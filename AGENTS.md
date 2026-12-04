@@ -4,8 +4,8 @@
 
 ## 一、定位、技术栈与现状边界
 
-- **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；本机实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（`D:\Applications\Custom\Antigravity CLI\agy.exe`）。
-- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发。标准库测试共 31 项（20 项引擎与配置、11 项分发）。
+- **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（通过 `PATH` 或 `--agy-bin` 调用）。
+- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 51 项（34 项引擎与配置、17 项分发）。
 - **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。
 
 ## 二、命令与快速验证闭环
@@ -34,7 +34,7 @@
 2. **`git` 调用必须带 `-c core.quotepath=false` 与 `-uall`**：Windows 下中文文件名默认会被八进制转义；不加 `-uall` 时新建子目录会被折叠成 `?? dir/`，导致 `nested/.env.local` 绕过敏感文件拦截。
 3. **Prompt 模板禁止用 `str.format()`**：阶段描述或测试失败 stderr 中常含花括号 `{}`，必须沿用 `render_stage_prompt` 的逐项 `.replace()` 替换。
 4. **防递归与静默守卫**：拉起子 `agy` 时必须注入 `ROADMAP_RUNNER_ACTIVE=1`、`PYTHONIOENCODING=utf-8` 与 `--disable-slash-commands`，防止子进程再次触发 `roadmap-runner` 套娃或输出人类收尾口令。
-5. **仅本地提交硬红线**：默认拦截 `main`/`master` 分支（需显式 `--allow-main`）；代码层硬编码禁止 `git push`、`git rebase`、`git reset --hard`、`git clean -fd`。
+5. **仅本地提交硬红线**：默认拦截 `main`/`master` 分支（需显式 `--allow-main`）；编排器启动时锁定已有阶段的验收命令基线，自身严禁执行 `git push`、`git rebase`、`git reset --hard`、`git clean -fd`。
 6. **文档命名优先级**：本仓保留 `docs/Roadmap.md`、`docs/architecture.md`、`docs/specs/`、`docs/handoff/` 作为引擎默认机器契约路径（优先级高于通用中文文件命名）；其余新增人类说明文档遵循简洁中文命名与 GFM 规范。
 
 ## 五、自主与确认边界
@@ -50,6 +50,6 @@
 | 了解当前进度、下一步目标与验收命令 | [docs/Roadmap.md](docs/Roadmap.md) |
 | 了解架构契约、`agy` 实测封包与五道门禁细节 | [docs/architecture.md](docs/architecture.md) |
 | 维护项目级配置 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) 与 [M2-S1 交接](docs/handoff/M2-S1-repo-config.md) |
-| 维护分发脚本、全局规则或多机部署指引 | [M2-S2 施工图](docs/specs/M2-S2-distribution-and-rules.md)、[M2-S2 交接](docs/handoff/M2-S2-distribution-and-rules.md) 与 [README.md](README.md) |
+| 维护分发脚本、全局规则或多机部署指引 | [维护与分发指南](docs/维护与分发.md)、[M2-S2 施工图](docs/specs/M2-S2-distribution-and-rules.md) 与 [M2-S2 交接](docs/handoff/M2-S2-distribution-and-rules.md) |
 | 调整主会话触发流程或战报格式 | [SKILL.md](SKILL.md) |
 | 查阅 CLI 参数速查与快速开始 | [README.md](README.md) |

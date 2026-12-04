@@ -1,6 +1,6 @@
 # roadmap-runner 演进 Roadmap
 
-- **当前状态**：M1 + M2 全部完成，无待执行阶段。**下一步**：需发布时，按 [README 分发流程](../README.md#接入-agent-skills-分发与多机部署) 同步至外部源仓；不属于本轮自动推进。
+- **当前状态**：M1 + M2 全部完成，无待执行阶段。**下一步**：需发布时，按 [维护与分发指南](维护与分发.md#2-接入-agent-skills-分发与多机部署) 同步至外部源仓；不属于本轮自动推进。
 - 全局契约：[architecture.md](architecture.md)
 - 默认验证命令：`python -m unittest discover -s tests -v`
 - 自动推进策略：单批上限 4 阶段；仅本地 commit，严禁 push

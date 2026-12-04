@@ -6,7 +6,7 @@
 
 ## 1. 本阶段结果摘要
 
-- 完成 `D:\WorkSapce\apps\roadmap-runner` 独立 Git 仓库与标准 Skill 结构搭建（`AGENTS.md`、`README.md`、`SKILL.md`、`schemas/`、`templates/`、`scripts/`、`tests/`、`docs/`）。
+- 完成 `roadmap-runner` 独立 Git 仓库与标准 Skill 结构搭建（`AGENTS.md`、`README.md`、`SKILL.md`、`schemas/`、`templates/`、`scripts/`、`tests/`、`docs/`）。
 - 完成零第三方依赖核心编排引擎 `scripts/run_roadmap.py`，落地四态 Roadmap 解析、`[PLAN]`/`[CHECKPOINT]` 处理、五道提交前确定性门禁、429/EOF 指数退避重试与半成品盘点提醒、认证/超时 0 重试停机、防并发文件锁与 `%TEMP%` 日志隔离。
 - 未做范围外内容：尚未实现目标仓库 `.roadmap-runner.json` 配置文件读取（留待 `M2-S1`）及 `agent-skills` 同步分发脚本（留待 `M2-S2`）。
 
