@@ -92,23 +92,49 @@ flowchart TD
 
 ---
 
-## 目标仓库约定：Roadmap 三层骨架
+## 目标仓库约定：Roadmap 结构与写法规范
 
-推荐在目标仓库采用「薄索引 + 全局契约 + 单阶段施工图/交接」三层文档结构（小型项目可省略 `architecture.md` 与 `specs/`，仅保留 `docs/Roadmap.md`）：
+`roadmap-runner` **不依赖任何全局规则即可独立使用**，但要求目标仓库的 Roadmap 文档遵守下方约定的目录组织与机器解析语法，否则引擎无法识别阶段、验收命令或交接文档。
+
+### 1. 推荐三层目录骨架（小项目可精简）
+
+中大型多阶段项目推荐采用「**薄索引 + 全局契约 + 单阶段施工图/交接**」三层文档结构，避免把几千行需求堆进单文件导致上下文膨胀；小型项目可省略 `architecture.md` 和 `specs/`，仅保留 `docs/Roadmap.md`（`docs/handoff/` 会由 Worker 按阶段自动创建）：
 
 ```text
 target-repo/
-├── docs/
-│   ├── Roadmap.md              # 进度真相源（由引擎自动解析）
-│   ├── architecture.md         # 可选：全局架构契约与不变量
-│   ├── specs/                  # 可选：单阶段施工图（仅在阶段行内链接时按需读取）
-│   └── handoff/                # 阶段交接记录（每阶段结束由 Worker 写入）
-└── .roadmap-runner.json        # 可选：项目级默认配置
+├── AGENTS.md                   # 强烈推荐：项目构建/测试命令、目录规范与禁改约定（Worker 优先读取）
+├── .gitignore                  # 强烈推荐：过滤构建产物/缓存/本地密钥，防止 git add -A 误提交
+├── .roadmap-runner.json        # 可选：项目级默认配置、禁改路径与分支策略
+└── docs/
+    ├── Roadmap.md              # 必需（薄索引）：全局进度真相源，引擎每阶段从这里解析下一任务
+    ├── architecture.md         # 可选（契约层）：技术栈、模块边界、数据契约与全局不变量
+    ├── specs/                  # 可选（阶段施工图）：复杂阶段详细设计，仅在阶段行内链接时按需注入
+    │   └── M1-S2-config.md
+    └── handoff/                # 必需（阶段交接，自动沉淀）：每阶段结束由 Worker 写入，供下一阶段接力
+        └── M1-S1-init.md
 ```
 
-### `docs/Roadmap.md` 标准示例
+- **索引层（`docs/Roadmap.md`）**：保持简洁，每个阶段占一行，写清唯一编号、一句话目标与验收命令；可通过 `--roadmap` 或 `.roadmap-runner.json` 的 `roadmap` 改路径（必须在仓库内）。
+- **契约层（`docs/architecture.md`）**：记录跨阶段不可破坏的架构约定。若 Roadmap 头部未显式声明链接，引擎会自动回退探测 `docs/architecture.md`。
+- **阶段施工图层（`docs/specs/`）**：按阶段拆分（如 `docs/specs/M1-S2-config.md`）。引擎**仅把当前阶段行内链接的 Spec 注入给 Worker**，并禁止 Worker 预读未来阶段 Spec。
+- **阶段交接层（`docs/handoff/`）**：每阶段收口由 Worker 参考 [templates/handoff_template.md](templates/handoff_template.md) 写入精炼交接记录（建议 `<= 80` 行，包含结果摘要、关键改动与接口契约、实证验证记录、给下一阶段的注意点）。门禁 3 会强制校验交接文档为仓库内真实文件（非符号链接）、大小 `>= 100` 字节，且**必须是本阶段新增或修改的文件**（不可复用旧阶段交接文档）。
 
-引擎通过约定语法自动识别默认验证命令、全局契约、阶段状态、Spec 链接、行内验收命令以及特殊标记：
+### 2. `docs/Roadmap.md` 精确解析语法
+
+引擎通过正则解析 `Roadmap.md`，同时兼容中文与不区分大小写的英文关键字（中英文冒号 `：` / `:` 均可）：
+
+| 语法元素 | 必需格式 / 示例 | 引擎解析规则与注意点 |
+| :--- | :--- | :--- |
+| **阶段行** | `- [ ] **M1-S2** 描述...` | 行首允许缩进；**`<stage_id>` 必须用 `**...**` 加粗包裹**，且仅允许 ASCII 字母、数字、`_`、`.`、`-`（`[A-Za-z0-9_.-]+`，不能含空格或中文），并在文档内保持唯一。 |
+| **四态复选框** | `- [ ]` / `- [x]` / `- [!]` / `- [-]` | `- [ ]` 待执行（自上而下取第一条）；`- [x]` / `- [X]` 已完成（跳过）；`- [!]` 阻塞（**最高优先级**：文档中存在任意一条即以 `blocked_existing` 退出码 `2` 停机，需人工解除）；`- [-]` 已取消（跳过）。 |
+| **全局契约** | `全局契约：[architecture.md](architecture.md)`<br>`Architecture: [architecture.md](architecture.md)` | 写在头部元数据区（也兼容 `Architecture Doc:`）；相对路径以 `Roadmap.md` 所在目录为基准，且不可越出仓库。 |
+| **默认验证命令** | ``默认验证命令：`python -m unittest discover -s tests -v` ``<br>``Default Verify: `pytest` `` | 写在头部元数据区（也兼容 `Default Verify Command:`）；**命令必须用反引号 `` `...` `` 包裹**。 |
+| **行内施工图** | `Spec：[M1-S2](specs/M1-S2-config.md)`<br>`Spec: [M1-S2](specs/M1-S2-config.md)` | 写在对应阶段行内，相对路径以 `Roadmap.md` 所在目录为基准。 |
+| **行内验收命令** | ``验收：`python -m unittest tests.test_config -v` ``<br>``Verify: `npm test -- config` `` | 写在对应阶段行内，**命令必须用反引号 `` `...` `` 包裹**；优先级高于头部默认验证命令与项目配置。 |
+| **交接链接** | `交接：[M1-S1](handoff/M1-S1-init.md)` | 阶段完成后由 Worker 补在行尾（供人工阅读与追溯；下一阶段启动时引擎优先传同批刚提交的交接文档，否则按 `docs/handoff/*.md` 最新修改时间定位）。 |
+| **特殊控制标记** | `[PLAN]` / `[CHECKPOINT]` | **区分大小写**，直接写在阶段行内：`[PLAN]` 指示 Worker 仅细化后续里程碑施工图；`[CHECKPOINT]` 指示该阶段本地提交后自动停机（`checkpoint_paused`）等待人工验收。 |
+
+### 3. `docs/Roadmap.md` 标准示例
 
 ```markdown
 # 项目演进 Roadmap
@@ -124,9 +150,7 @@ target-repo/
 - [ ] **M2-P0** [PLAN] 基于 M1 真实代码细化 M2 施工图到 `docs/specs/`
 ```
 
-- **四态复选框**：`- [ ]` 待执行（按文档顺序取第一项）、`- [x]` 已完成、`- [!]` 阻塞（存在任意一项时引擎立即停机等待人工解除）、`- [-]` 已取消（自动跳过）。
-- **中英文关键字双兼容**：同时支持中文标签（`全局契约`、`默认验证命令`、`验收`、`Spec`）与不区分大小写的英文标签（`Architecture`、`Default Verify`、`Verify`、`Spec`）。
-- **特殊标记**：`[PLAN]` 指示 Worker 仅产出或修正后续阶段的施工图文档；`[CHECKPOINT]` 指示该阶段提交后自动停机等待人工验收。
+> 建议首次接入任意仓库时，先执行 `--dry-run` 核对引擎解析出的 `stage_id`、`resolved_verify_cmd` 与拼装 Prompt 是否完全符合预期。
 
 ---
 
@@ -213,10 +237,56 @@ python -m unittest discover -s tests -v
 }
 ```
 
-- **参数优先级**：显式 CLI 参数 > 项目配置 > 内置默认值（`max_stages` 为 `1–8` 整数，`timeout` 为正整数）。
+- **参数优先级**：显式 CLI 参数 > 项目配置 > 内置默认值（`max_stages` 为 `1–8` 整数，`timeout` 为正整数；示例中的 `model` 请替换为你本机 `agy` 可用的模型 ID，不填则沿用 CLI 默认模型）。
 - **复验命令优先级**：`--verify-cmd` > 阶段行内 `验收` > Roadmap 头部 `默认验证命令` > `default_verify_cmd`；全部未设置时不执行，显式 `--verify-cmd none` 跳过复验。
-- **禁改路径**：`forbid_paths` 与 `--forbid-path` 取并集；内置敏感文件规则始终强制生效。
+- **禁改路径**：`forbid_paths` 与 `--forbid-path` 取并集，每项必须为仓库内有效相对路径（不可带前导 `/`、`..` 或盘符）；内置敏感文件规则始终强制生效。
 - **分支保护**：`protected_branches` 按完整分支名精确匹配；`--allow-main` 仅豁免内置 `main` / `master` 保护。配置非空 `allow_branches` 时按区分大小写的通配符匹配且必须至少命中一项，`--allow-main` 也不能绕过白名单。
+
+---
+
+## 使用注意事项
+
+### 1. Git 仓库、分支与 `.gitignore` 约束
+
+- **必须传入仓库根目录**：`--repo` 必须指向 Git 仓库根目录（不支持传入子目录），且已配置本地 `git user.name` 与 `git user.email`。
+- **禁止游离 HEAD 与默认主分支保护**：游离 HEAD（detached HEAD）状态会被直接拦截；`main` / `master` 默认受保护，建议先切功能分支（如 `git checkout -b feat/roadmap-auto`）。
+- **维护好 `.gitignore`**：门禁 5 提交时执行 `git add -A`。务必在目标仓库的 `.gitignore` 中忽略构建产物、依赖缓存、虚拟环境与本地临时文件，避免无关文件被一并提交或因临时凭证文件触发敏感拦截。
+- **禁止 Worker 自行提交或切分支**：引擎会锁定阶段启动时的分支名与 `HEAD` 哈希，Worker 擅自 `git commit`、切分支或越界勾选后续阶段都会被门禁拦截。
+- **永不自动推送**：编排器仅做本地提交，不执行 `git push` / `rebase` / `reset --hard` / `clean -fd`。批次结束后请人工审阅 `git log` 与 `git diff`，确认无误再自行推送或创建 PR。
+- **中断续跑方式**：默认要求启动前工作区干净；若上一轮因报错、超限或超时中断并留下半成品改动，先用 `git status` / `git diff` 检查现场，确认保留并续跑时传入 `--resume-dirty`（引擎会对照 `HEAD` 上的 Roadmap，避免已提前勾选但未提交的阶段被跳过，同时锁定 `HEAD` 上的验收命令基线）。
+
+### 2. 验证命令安全、基线锁定与超时
+
+- **通过系统 Shell 执行验收命令**：门禁 4 会直接执行解析出的验证命令，**请勿在未审查的第三方不可信仓库上盲跑**，务必先 `--dry-run` 核对 `resolved_verify_cmd`。
+- **防篡改基线锁定**：引擎在启动时会锁定已有待办阶段的验收命令与头部默认验证命令，防止 Worker 在执行期间修改 `Roadmap.md` 弱化或替换验证命令来绕过门禁。
+- **独立复验超时上限**：单次独立复验命令的超时上限为 `min(--timeout, 600)` 秒（最长 10 分钟）。若项目全量测试耗时较长，建议在常规阶段行内写定向快测命令，把全量回归放在 `[CHECKPOINT]` 阶段。
+- **跳过复验场景**：对于 `[PLAN]` 纯规划阶段或尚未建立自动化测试的起步阶段，可显式传 `--verify-cmd none` 跳过门禁 4（战报中记为 `skipped`）。
+
+### 3. 权限模式、阶段粒度与成本控制
+
+- **权限模式选择**：默认 `--mode accept-edits`；若仓库测试或工具命令需要更多执行权限，可结合可信度切换为 `--mode auto`；`--dangerously-skip-permissions` **仅限完全隔离的沙箱或测试仓库谨慎启用**。
+- **合理拆分阶段粒度**：建议单阶段工作量控制在 5–15 分钟内。单阶段默认超时 `--timeout 1200`（20 分钟），**超时 0 重试直接停机**并保留现场，避免超大任务反复重跑消耗配额。
+- **善用 `[CHECKPOINT]` 与 `--max-stages`**：默认每批最多推进 3 个阶段（硬上限 8），建议在关键里程碑或高风险改动后放置 `[CHECKPOINT]` 人工把关。
+
+### 4. 与个人全局规则配合（防冲突与防递归）
+
+- **零全局配置即可运行**：脚本拉起子 `agy` 时会自动注入 `ROADMAP_RUNNER_ACTIVE=1`、`PYTHONIOENCODING=utf-8` 与 `--disable-slash-commands`，并在内置 Prompt 模板里约束 Worker 行为。
+- **若你配置了个人全局规则（如 `AGENTS.md` / `GEMINI.md`）**：如果全局规则里包含“阶段结束后自动提交 / 提示提交 / 触发跨 Agent 复核 / 自动调用其他编排”等习惯，建议补充一条 **Worker 守卫规则** 以免与外部编排冲突：
+
+```markdown
+- **自动推进 Worker 守卫**：当 `ROADMAP_RUNNER_ACTIVE=1` 时，仅完成当前单阶段任务；严禁再次调用 `roadmap-runner` 或外层编排，严禁自行执行 `git commit` / `git push`、反向跨 Agent 委派或输出面向人类的收尾提醒；触及两轮止损或需人工确认的红线时，直接返回 `blocked` 并写清 `blocker_reason`。
+```
+
+### 5. 进程退出码、日志与并发锁排查
+
+| 退出码 | 对应 `overall_status` | 含义与后续动作 |
+| :--- | :--- | :--- |
+| `0` | `all_done` / `dry_run` / `checkpoint_paused` / `max_stages_reached` | 正常结束或到达人工验收/批次上限，查看摘要或 `--report-json` 决定是否继续。 |
+| `2` | `blocked` / `blocked_existing` | 命中人工阻塞（Roadmap 存在 `- [!]` 或 Worker 主动上报 `blocked`）。按停机说明决策并解除 `- [!]` 后再运行。 |
+| `1` | `failed` | 前置检查失败、配置错误、鉴权/配额/超时异常或门禁未通过。现场保留在工作区，可查看临时日志后修复或 `--resume-dirty` 续跑。 |
+
+- **原始日志位置**：每轮 `agy` 与复验的完整输出写入系统临时目录 `%TEMP%/roadmap-runner-logs/<repo-name>/`（macOS / Linux 为 `$TMPDIR` 或 `/tmp/roadmap-runner-logs/<repo-name>/`），绝不污染目标仓库。
+- **并发锁位置**：防并发锁写入 `<git-dir>/roadmap-runner.lock`（兼容 `git worktree`）；异常中断遗留的失效 PID 锁会在下次启动时自动回收。
 
 ---
 
