@@ -19,10 +19,10 @@ description: Run multi-stage Roadmap automation in a Git repository by launching
 
 在目标 Git 仓库内快速确认：
 
-1. Roadmap 文件存在（默认 `docs/Roadmap.md`，可通过 `--roadmap` 指定），且不含未解除的 `- [!]` 阻塞阶段；
+1. 确认项目配置来源（默认可选的 `.roadmap-runner.json`；`--config` 可指定相对目标仓库的路径或绝对路径）。按 `--roadmap` > 配置的 `roadmap` > `docs/Roadmap.md` 找到 Roadmap，确认不含未解除的 `- [!]` 阻塞阶段；
 2. 检查 `git status --porcelain` 工作区干净（若存在上次中断留下的半成品改动，先向用户确认清理还是传入 `--resume-dirty`）；
-3. 检查当前 Git 分支：默认不在 `main` / `master` 分支直接自动提交（建议切功能分支；若用户明确要求在主分支本地提交，再传 `--allow-main`）；
-4. 确认本次推进参数：`--max-stages`（默认 `3`，单批硬上限 `8`）、`--model` / `--effort`、以及是否需要显式覆写 `--verify-cmd` 或 `--forbid-path`。
+3. 检查当前分支是否受保护、是否匹配项目配置中的非空 `allow_branches` 白名单。`--allow-main` 仅在用户明确要求时传入，只豁免内置主分支保护，不豁免白名单或自定义受保护分支；
+4. 运行参数以显式 CLI 为先，其次为项目配置：如 `max_stages`（内置默认 `3`，硬上限 `8`）、`timeout`、`mode`、`model`、`effort`。验收命令按 CLI > 阶段行内 > Roadmap 头部 > 项目配置解析；`--forbid-path` 仅追加禁区。
 
 ### 第 2 步：启动外部 Python 编排引擎
 

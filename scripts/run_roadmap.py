@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import dataclasses
 import datetime
+import fnmatch
 import json
 import os
 import random
@@ -29,6 +30,16 @@ MIN_HANDOFF_BYTES = 100
 TRANSIENT_BACKOFF_SECONDS = (30, 90, 240)
 TRANSIENT_JITTER_MAX_SECONDS = 15
 PROTECTED_BRANCHES = frozenset({"main", "master"})
+MODES = ("accept-edits", "auto", "plan")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+RUNTIME_DEFAULTS = {
+    "roadmap": "docs/Roadmap.md",
+    "max_stages": 3,
+    "timeout": 1200,
+    "mode": "accept-edits",
+    "model": None,
+    "effort": None,
+}
 
 SAFE_ENV_TEMPLATE_RE = re.compile(r"(^|/)\.env\.(example|sample|template)$", re.IGNORECASE)
 SENSITIVE_PATTERNS = (
@@ -766,13 +777,79 @@ def write_attempt_log(
     return log_path
 
 
-def resolve_verify_cmd(cli_verify_cmd: str | None, stage: StageInfo, meta: RoadmapMeta) -> str:
+def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[str, Any], str]:
+    path = repo / (".roadmap-runner.json" if config_path is None else config_path)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as exc:
+        if config_path is None:
+            return {}, ""
+        raise ValueError(f"指定的配置文件不存在：{path}") from exc
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"无法读取 JSON 配置文件 {path}：{exc}") from exc
+
+    if not isinstance(config, dict):
+        raise ValueError(f"配置文件 {path} 的顶层必须是 JSON 对象")
+    for key, value in config.items():
+        match key:
+            case "roadmap" | "model":
+                valid = isinstance(value, str) and bool(value.strip())
+                expected = "非空字符串"
+            case "default_verify_cmd":
+                valid = isinstance(value, str)
+                expected = "字符串"
+            case "forbid_paths" | "protected_branches" | "allow_branches":
+                valid = isinstance(value, list) and all(
+                    isinstance(item, str) and item.strip() for item in value
+                )
+                expected = "非空字符串组成的数组"
+            case "max_stages":
+                valid = type(value) is int and 1 <= value <= MAX_STAGES_HARD_LIMIT
+                expected = f"1 到 {MAX_STAGES_HARD_LIMIT} 之间的整数"
+            case "timeout":
+                valid = type(value) is int and value > 0
+                expected = "正整数"
+            case "mode" | "effort":
+                choices = MODES if key == "mode" else EFFORT_LEVELS
+                valid = value in choices
+                expected = "以下值之一：" + "、".join(choices)
+            case _:
+                raise ValueError(f"配置文件 {path} 包含未知字段：{key}")
+        if not valid:
+            raise ValueError(f"配置文件 {path} 的 {key} 必须为{expected}")
+    return config, str(path)
+
+
+def merge_runtime_config(args: argparse.Namespace, config: dict[str, Any]) -> argparse.Namespace:
+    merged = argparse.Namespace(**vars(args))
+    for key, default in RUNTIME_DEFAULTS.items():
+        if getattr(args, key, None) is None:
+            setattr(merged, key, config.get(key, default))
+    cli_forbidden = getattr(args, "forbid_path", None) or []
+    merged.forbid_path = list(dict.fromkeys(config.get("forbid_paths", []) + cli_forbidden))
+    return merged
+
+
+def check_branch_policy(
+    branch: str, protected_branches: list[str], allow_branches: list[str], allow_main: bool
+) -> str:
+    if branch in PROTECTED_BRANCHES:
+        if not allow_main:
+            return f"当前位于受保护分支 '{branch}'，请切换分支或显式传入 --allow-main。"
+    elif branch in protected_branches:
+        return f"当前位于项目受保护分支 '{branch}'，禁止自动提交。"
+    if allow_branches and not any(fnmatch.fnmatchcase(branch, pat) for pat in allow_branches):
+        return f"分支 '{branch}' 未命中白名单：{', '.join(allow_branches)}"
+    return ""
+
+
+def resolve_verify_cmd(
+    cli_verify_cmd: str | None, stage: StageInfo, meta: RoadmapMeta, config_default_verify_cmd: str = ""
+) -> str:
     if cli_verify_cmd is not None:
         cleaned = cli_verify_cmd.strip()
         return "" if cleaned.lower() == "none" else cleaned
-    if stage.verify_cmd:
-        return stage.verify_cmd
-    return meta.default_verify_cmd
+    return stage.verify_cmd or meta.default_verify_cmd or config_default_verify_cmd
 
 
 def run_roadmap_pipeline(
@@ -784,8 +861,6 @@ def run_roadmap_pipeline(
     jitter_fn: Callable[[], float] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     repo = Path(args.repo).resolve()
-    roadmap_rel = normalize_rel_path(args.roadmap)
-    roadmap_path = (repo / roadmap_rel).resolve()
     schema_path = Path(args.schema).resolve()
     prompt_template_path = Path(args.prompt_template).resolve()
     handoff_template_path = Path(args.handoff_template).resolve()
@@ -793,7 +868,8 @@ def run_roadmap_pipeline(
     report: dict[str, Any] = {
         "overall_status": "failed",
         "repo": str(repo),
-        "roadmap": roadmap_rel,
+        "roadmap": "",
+        "config_path": "",
         "branch": "",
         "stages_committed": [],
         "stopped_stage_id": "",
@@ -802,14 +878,27 @@ def run_roadmap_pipeline(
         "total_tokens": 0,
     }
 
+    if not repo.is_dir():
+        report["stopped_reason"] = f"目标仓库目录不存在：{repo}"
+        return 1, report
+
+    try:
+        config, report["config_path"] = load_repo_config(repo, getattr(args, "config", None))
+    except ValueError as exc:
+        report["stopped_reason"] = str(exc)
+        return 1, report
+
+    args = merge_runtime_config(args, config)
+    protected_branches = config.get("protected_branches", [])
+    allow_branches = config.get("allow_branches", [])
+    config_verify = config.get("default_verify_cmd", "")
+    roadmap_rel = normalize_rel_path(args.roadmap)
+    roadmap_path = (repo / roadmap_rel).resolve()
+    report["roadmap"] = roadmap_rel
     if args.max_stages < 1 or args.max_stages > MAX_STAGES_HARD_LIMIT:
         report["stopped_reason"] = (
             f"--max-stages 必须在 1 到 {MAX_STAGES_HARD_LIMIT} 之间，当前为 {args.max_stages}"
         )
-        return 1, report
-
-    if not repo.is_dir():
-        report["stopped_reason"] = f"目标仓库目录不存在：{repo}"
         return 1, report
 
     if not roadmap_path.is_file():
@@ -834,11 +923,11 @@ def run_roadmap_pipeline(
     branch = get_current_branch(repo)
     report["branch"] = branch
 
-    if not args.dry_run and branch in PROTECTED_BRANCHES and not args.allow_main:
-        report["stopped_reason"] = (
-            f"当前位于受保护分支 '{branch}'，默认禁止自动提交。请切换到功能分支，或显式传入 --allow-main。"
-        )
-        return 1, report
+    if not args.dry_run:
+        reason = check_branch_policy(branch, protected_branches, allow_branches, args.allow_main)
+        if reason:
+            report["stopped_reason"] = reason
+            return 1, report
 
     initial_changed = get_changed_files(repo)
     if initial_changed and not args.dry_run and not args.resume_dirty:
@@ -876,7 +965,7 @@ def run_roadmap_pipeline(
             recent_commits=get_recent_commits(repo),
             retry_notice=retry_notice,
         )
-        verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta)
+        verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta, config_verify)
         report["overall_status"] = "dry_run"
         report["next_stage"] = dataclasses.asdict(stage)
         report["resolved_verify_cmd"] = verify_cmd
@@ -922,7 +1011,7 @@ def run_roadmap_pipeline(
                     )
                     return 1, report
 
-            verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta)
+            verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta, config_verify)
             retry_notice = ""
             if first_stage_dirty_resume:
                 retry_notice = build_dirty_resume_notice("上次中断残留半成品（--resume-dirty）", initial_changed)
@@ -1169,13 +1258,13 @@ def run_roadmap_pipeline(
                         return 1, report
 
                 # ===== 提交前门禁 5：分支保护与本地提交 =====
-                current_branch_now = get_current_branch(repo)
-                if current_branch_now in PROTECTED_BRANCHES and not args.allow_main:
+                reason = check_branch_policy(
+                    get_current_branch(repo), protected_branches, allow_branches, args.allow_main
+                )
+                if reason:
                     report["overall_status"] = "failed"
                     report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = (
-                        f"提交前检测到当前分支已切换为受保护分支 '{current_branch_now}'，拒绝自动提交。"
-                    )
+                    report["stopped_reason"] = f"提交前门禁：{reason}"
                     return 1, report
 
                 short_hash, final_title = commit_stage_changes(
@@ -1229,20 +1318,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Antigravity Roadmap 自动推进器：逐阶段拉起全新 agy 进程并在门禁校验后本地提交。"
     )
     parser.add_argument("--repo", default=".", help="目标 Git 仓库路径（默认当前目录）")
-    parser.add_argument("--roadmap", default="docs/Roadmap.md", help="Roadmap 相对路径（默认 docs/Roadmap.md）")
-    parser.add_argument("--max-stages", type=int, default=3, help="单次最多推进阶段数（1–8，默认 3）")
-    parser.add_argument("--timeout", type=int, default=1200, help="单阶段超时秒数（默认 1200）")
+    parser.add_argument("--config", default=None, help="项目配置路径，相对目标仓库（默认 .roadmap-runner.json）")
+    parser.add_argument("--roadmap", default=None, help="Roadmap 相对路径（默认 docs/Roadmap.md）")
+    parser.add_argument("--max-stages", type=int, default=None, help="单次最多推进阶段数（1–8，默认 3）")
+    parser.add_argument("--timeout", type=int, default=None, help="单阶段超时秒数（默认 1200）")
     parser.add_argument("--model", default=None, help="透传给 agy --model 的模型 ID")
     parser.add_argument(
         "--effort",
         default=None,
-        choices=("low", "medium", "high", "xhigh", "max"),
+        choices=EFFORT_LEVELS,
         help="透传给 agy --effort 的思考档位",
     )
     parser.add_argument(
         "--mode",
-        default="accept-edits",
-        choices=("accept-edits", "auto", "plan"),
+        default=None,
+        choices=MODES,
         help="透传给 agy --mode 的执行模式（默认 accept-edits）",
     )
     parser.add_argument(
@@ -1292,7 +1382,8 @@ def print_summary(report: dict[str, Any]) -> None:
     status = report.get("overall_status", "unknown")
     if status == "dry_run":
         stage = report.get("next_stage", {})
-        print(f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | 独立复验: {report.get('resolved_verify_cmd') or '（无）'}")
+        print(f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | Roadmap: {report['roadmap']} | "
+              f"独立复验: {report.get('resolved_verify_cmd') or '（无）'}")
         print("--- 拼装 Prompt 预览 ---")
         print(report.get("rendered_prompt", ""))
         return

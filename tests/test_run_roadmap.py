@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -64,7 +66,9 @@ def _sample_handoff_text(stage_id: str) -> str:
 
 
 class TempGitRepoMixin:
-    def create_temp_repo(self, roadmap_content: str, branch: str = "feat/auto") -> Path:
+    def create_temp_repo(
+        self, roadmap_content: str, branch: str = "feat/auto", *, config: dict | None = None
+    ) -> Path:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name)
@@ -79,6 +83,8 @@ class TempGitRepoMixin:
         (repo / "docs" / "Roadmap.md").write_text(roadmap_content, encoding="utf-8")
         (repo / "src").mkdir(exist_ok=True)
         (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        if config is not None:
+            (repo / ".roadmap-runner.json").write_text(json.dumps(config), encoding="utf-8")
 
         self._git(repo, "add", "-A")
         self._git(repo, "commit", "-m", "chore: 初始化测试仓库")
@@ -205,6 +211,148 @@ class TestParsersAndPolicies(unittest.TestCase):
         self.assertIn("--output-format", cmd)
         self.assertIn("--json-schema", cmd)
         self.assertIn("--disable-slash-commands", cmd)
+
+
+class TestRepoConfig(TempGitRepoMixin, unittest.TestCase):
+    ROADMAP = "- [ ] **M1-S1** 初始阶段\n- [ ] **M1-S2** 后续阶段\n"
+    CONFIG = {
+        "max_stages": 1, "timeout": 47, "mode": "auto", "model": "test-model", "effort": "high",
+        "default_verify_cmd": "repo-check", "forbid_paths": ["deploy/", "migrations/"],
+        "protected_branches": ["release"], "allow_branches": ["feat/*", "chore/*"],
+    }
+
+    def finish_stage(self, repo: Path, *_args: object) -> rr.ProcessResult:
+        roadmap = repo / "docs" / "Roadmap.md"
+        roadmap.write_text(self.ROADMAP.replace("[ ]", "[x]", 1), encoding="utf-8")
+        handoff = "docs/handoff/M1-S1.md"
+        (repo / handoff).parent.mkdir()
+        (repo / handoff).write_text(_sample_handoff_text("M1-S1"), encoding="utf-8")
+        return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload("M1-S1", handoff)), "")
+
+    def test_runtime_uses_config_without_cli(self) -> None:
+        repo = self.create_temp_repo(self.ROADMAP, config=self.CONFIG)
+        args = self.build_args(repo)
+        del args.config  # 旧调用方构造的 Namespace 不含新参数
+
+        def worker(repo, cmd, prompt, timeout, env):
+            self.assertEqual(timeout, 47)
+            for flag, expected in [
+                ("--mode", "auto"), ("--model", "test-model"), ("--effort", "high"),
+                ("--print-timeout", "47s"),
+            ]:
+                self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+            return self.finish_stage(repo)
+
+        verify_calls = []
+
+        def verify(_repo, cmd, timeout):
+            verify_calls.append((cmd, timeout))
+            return rr.ProcessResult(0, "", "")
+
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=worker, verify_executor=verify)
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual(report["overall_status"], "max_stages_reached")
+        self.assertEqual(len(report["stages_committed"]), 1)
+        self.assertEqual(verify_calls, [("repo-check", 47)])
+        self.assertEqual(Path(report["config_path"]), repo / ".roadmap-runner.json")
+
+    def test_explicit_cli_overrides_and_forbidden_union(self) -> None:
+        args = rr.build_arg_parser().parse_args([
+            "--roadmap", "cli.md", "--max-stages", "3", "--timeout", "1200", "--mode", "plan",
+            "--model", "cli-model", "--effort", "low", "--forbid-path", "deploy/",
+            "--forbid-path", "tools/",
+        ])
+        merged = rr.merge_runtime_config(args, {**self.CONFIG, "roadmap": "repo.md"})
+        self.assertEqual((merged.roadmap, merged.max_stages, merged.timeout), ("cli.md", 3, 1200))
+        self.assertEqual((merged.mode, merged.model, merged.effort), ("plan", "cli-model", "low"))
+        self.assertEqual(merged.forbid_path, ["deploy/", "migrations/", "tools/"])
+
+    def test_verify_cmd_precedence(self) -> None:
+        meta = rr.RoadmapMeta(default_verify_cmd="header")
+        stage = rr.StageInfo("pending", verify_cmd="inline")
+        self.assertEqual(rr.resolve_verify_cmd("none", stage, meta, "config"), "")
+        self.assertEqual(rr.resolve_verify_cmd("cli", stage, meta, "config"), "cli")
+        self.assertEqual(rr.resolve_verify_cmd(None, stage, meta, "config"), "inline")
+        stage.verify_cmd = ""
+        self.assertEqual(rr.resolve_verify_cmd(None, stage, meta, "config"), "header")
+
+    def test_dry_run_config_sources_and_display(self) -> None:
+        repo = self.create_temp_repo(self.ROADMAP)
+        (repo / "tasks.md").write_text("- [ ] **X1** 配置指定的阶段\n", encoding="utf-8")
+        config = {"roadmap": "tasks.md", "default_verify_cmd": "repo-check"}
+        default_path = repo / ".roadmap-runner.json"
+        custom_path = repo / "docs" / "custom.json"
+        for path in (default_path, custom_path):
+            path.write_text(json.dumps(config), encoding="utf-8")
+        for option, expected in [(None, default_path), ("docs/custom.json", custom_path),
+                                 (str(custom_path), custom_path)]:
+            with self.subTest(option=option):
+                args = self.build_args(repo, dry_run=True, config=option)
+                code, report = rr.run_roadmap_pipeline(args)
+                self.assertEqual(code, 0, report["stopped_reason"])
+                self.assertEqual(Path(report["config_path"]), expected)
+                self.assertEqual(report["roadmap"], "tasks.md")
+                self.assertEqual(report["next_stage"]["stage_id"], "X1")
+                self.assertEqual(report["resolved_verify_cmd"], "repo-check")
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    rr.print_summary(report)
+                self.assertIn("tasks.md", output.getvalue())
+                self.assertIn("repo-check", output.getvalue())
+
+    def test_invalid_config_fails_preflight_even_in_dry_run(self) -> None:
+        repo = self.create_temp_repo(self.ROADMAP)
+        path = repo / ".roadmap-runner.json"
+        self.assertEqual(rr.load_repo_config(repo), ({}, ""))
+        args = self.build_args(repo, dry_run=True, config=".roadmap-runner.json")
+        code, report = rr.run_roadmap_pipeline(args)
+        self.assertEqual(code, 1)
+        self.assertIn("配置文件不存在", report["stopped_reason"])
+        args.config = None
+        for raw, reason in [
+            ("{", "JSON"), ("[]", "顶层"), ('{"typo": true}', "未知字段"),
+            ('{"max_stages": true}', "max_stages"), ('{"max_stages": 9}', "max_stages"),
+            ('{"timeout": false}', "timeout"), ('{"timeout": 0}', "timeout"),
+            ('{"forbid_paths": "deploy/"}', "forbid_paths"), ('{"allow_branches": [""]}', "allow_branches"),
+            ('{"protected_branches": [1]}', "protected_branches"), ('{"mode": []}', "mode"),
+            ('{"effort": "fast"}', "effort"), ('{"default_verify_cmd": null}', "default_verify_cmd"),
+            ('{"roadmap": ""}', "roadmap"), ('{"model": " "}', "model"),
+        ]:
+            with self.subTest(raw=raw):
+                path.write_text(raw, encoding="utf-8")
+                code, report = rr.run_roadmap_pipeline(args)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, report["stopped_reason"])
+                self.assertEqual(report["log_files"], [])
+
+    def test_branch_policy_rechecked_before_commit(self) -> None:
+        for target, reason in [("release", "受保护分支"), ("Feat/new", "feat/*, chore/*"),
+                               ("main", "白名单")]:
+            with self.subTest(target=target):
+                repo = self.create_temp_repo(self.ROADMAP, branch="chore/start", config=self.CONFIG)
+                head = self._git(repo, "rev-parse", "HEAD")
+                args = self.build_args(repo, allow_main=True)
+
+                def switch_branch(_repo, _cmd, _timeout):
+                    if target == "main":
+                        self._git(repo, "switch", target)
+                    else:
+                        self._git(repo, "switch", "-c", target)
+                    return rr.ProcessResult(0, "", "")
+
+                code, report = rr.run_roadmap_pipeline(
+                    args, agy_executor=self.finish_stage, verify_executor=switch_branch
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("提交前门禁", report["stopped_reason"])
+                self.assertIn(reason, report["stopped_reason"])
+                self.assertEqual(self._git(repo, "rev-parse", "HEAD"), head)
+
+                # 同一分支再次启动，必须在调用 worker 之前因同一策略拦截。
+                code, report = rr.run_roadmap_pipeline(args, agy_executor=self.fail)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, report["stopped_reason"])
+                self.assertEqual(report["log_files"], [])
 
 
 class TestPipelineAndFailureDrills(TempGitRepoMixin, unittest.TestCase):

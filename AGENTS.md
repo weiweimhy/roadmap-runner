@@ -5,8 +5,8 @@
 ## 一、定位、技术栈与现状边界
 
 - **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；本机实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（`D:\Applications\Custom\Antigravity CLI\agy.exe`）。
-- **现状基线（M1 已完成）**：已完成核心编排引擎 `scripts/run_roadmap.py`、结构化 Schema、Prompt/交接模板、`SKILL.md` 与 14 项 `unittest` 单测/临时 Git 仓故障演练，并通过本机 `agy` CLI 真实 Schema 冒烟。
-- **后续规划（待实现）**：M2 的目标仓库 `.roadmap-runner.json` 配置加载与 `agent-skills` 分发脚本尚未实现，严禁把规划能力描述为已上线功能；进度唯一真相源见 [docs/Roadmap.md](docs/Roadmap.md)。
+- **现状基线**：M1 核心编排引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2-S1 已支持目标仓库 `.roadmap-runner.json` 配置，测试共 20 项。
+- **后续规划（待实现）**：M2-S2 的全局规则同步指引与 `agent-skills` 分发脚本尚未实现；进度唯一真相源见 [docs/Roadmap.md](docs/Roadmap.md)。
 
 ## 二、命令与快速验证闭环
 
@@ -14,7 +14,7 @@
 
 | 用途 | 命令 | 说明 |
 | :--- | :--- | :--- |
-| 全量单测与故障演练 | `python -m unittest discover -s tests -v` | 首选验收命令（~3–4s，覆盖 14 个单测与临时 Git 仓演练） |
+| 全量单测与故障演练 | `python -m unittest discover -s tests -v` | 首选验收命令，覆盖配置校验与临时 Git 仓故障演练 |
 | 单类 / 单用例快检 | `python -m unittest tests.test_run_roadmap.TestParsersAndPolicies -v` | 仅跑解析与安全策略快检（<0.5s） |
 | 干跑解析与 Prompt 预览 | `python scripts/run_roadmap.py --repo . --dry-run` | 不调用 `agy`，验证 Roadmap / 架构 / Spec / 交接四层指针拼装 |
 | 语法快速校验 | `python -m py_compile scripts/run_roadmap.py tests/test_run_roadmap.py` | 零副作用静态语法检查 |
@@ -47,6 +47,6 @@
 | :--- | :--- |
 | 了解当前进度、下一步目标与验收命令 | [docs/Roadmap.md](docs/Roadmap.md) |
 | 了解架构契约、`agy` 实测封包与五道门禁细节 | [docs/architecture.md](docs/architecture.md) |
-| 实现下一阶段 `M2-S1`（项目级配置） | [docs/specs/M2-S1-repo-config.md](docs/specs/M2-S1-repo-config.md) 与 [docs/handoff/M1-S1-S3-mvp-bootstrap.md](docs/handoff/M1-S1-S3-mvp-bootstrap.md) |
+| 维护项目级配置 / 接续 M2-S2 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) 与 [M2-S1 交接](docs/handoff/M2-S1-repo-config.md) |
 | 调整主会话触发流程或战报格式 | [SKILL.md](SKILL.md) |
 | 查阅 CLI 参数速查与快速开始 | [README.md](README.md) |

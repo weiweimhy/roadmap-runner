@@ -1,6 +1,6 @@
 # roadmap-runner 演进 Roadmap
 
-- **当前所处阶段**：`M1`（核心闭环 MVP）已完工并实测通过；**下一步指针** → `M2-S1`（支持目标仓库 `.roadmap-runner.json` 配置加载）
+- **当前所处阶段**：`M2-S2` 待执行（`M2-S1` 项目配置已完成）；**下一步指针** → `M2-S2` 全局规则同步指引与 `agent-skills` 分发脚本
 - 全局契约：[architecture.md](architecture.md)
 - 默认验证命令：`python -m unittest discover -s tests -v`
 - 自动推进策略：单批上限 4 阶段；仅本地 commit，严禁 push
@@ -13,5 +13,5 @@
 
 ## M2：项目配置与分发集成
 
-- [ ] **M2-S1** 支持从目标仓库 `.roadmap-runner.json` 读取项目级默认验证命令、禁改路径与分支白名单 | Spec：[M2-S1](specs/M2-S1-repo-config.md) | 验收：`python -m unittest discover -s tests -v`
+- [x] **M2-S1** 支持从目标仓库 `.roadmap-runner.json` 读取项目级默认验证命令、禁改路径与分支白名单 | Spec：[M2-S1](specs/M2-S1-repo-config.md) | 验收：`python -m unittest discover -s tests -v` | 交接：[M2-S1](handoff/M2-S1-repo-config.md)
 - [ ] **M2-S2** 增加全局规则同步指引与接入 `agent-skills` 分发脚本 | 验收：`python -m unittest discover -s tests -v`
