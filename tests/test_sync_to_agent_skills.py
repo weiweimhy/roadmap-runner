@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -145,7 +146,7 @@ class TestSkillDistribution(unittest.TestCase):
     def test_hardcoded_paths_fail_before_any_changes(self) -> None:
         self.assertEqual(self.run_cli(), 0)
         before = snapshot(self.skill)
-        for sample in (r"C:\private\file", r"D:\\escaped", "/Users/alice/file", "/home/bob/file"):
+        for sample in (r"C:\private\file", r"D:\\escaped", "C:/Users/alice/file", "/Users/alice/file", "/home/bob/file"):
             with self.subTest(sample=sample):
                 (self.skill / "SKILL.md").write_text(f"path: `{sample}`", encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "硬编码"):
@@ -154,6 +155,108 @@ class TestSkillDistribution(unittest.TestCase):
         self.assertEqual(sync.find_hardcoded_paths("<skill-root>/scripts ~/.agents/skills"), [])
         self.assertEqual(self.run_cli(), 0)
         self.assertEqual((self.skill / "SKILL.md").read_bytes(), before[Path("SKILL.md")][1])
+        (self.skill / "templates/stage_prompt.md").write_text("C:/Users/alice/file", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "templates/stage_prompt.md 含硬编码"):
+            sync.sync_skill_to_repo(self.repo, "another", source_root=self.skill)
+        self.assertFalse((self.repo / "another").exists())
+        self.assertEqual(sync.find_hardcoded_paths("https://example.com"), [])
+
+    def test_unmanaged_target_refused_in_all_modes(self) -> None:
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        validator = scripts / "validate-skills.ps1"
+        validator.write_bytes(b"keep")
+        before = snapshot(self.repo)
+        for mode in ([], ["--check"], ["--dry-run"]):
+            self.assertEqual(self.run_cli("--skill-name", "scripts", *mode), 1)
+            self.assertIn("缺少 SKILL.md", self.output.getvalue())
+            self.assertEqual(snapshot(self.repo), before)
+        validator.unlink()
+        self.assertEqual(self.run_cli("--skill-name", "scripts"), 0)
+        (scripts / "SKILL.md").rename(scripts / "skill.md")
+        self.assertEqual(self.run_cli("--skill-name", "scripts"), 0)
+        self.assertIn("SKILL.md", [p.name for p in scripts.iterdir()])
+
+    def test_deep_asset_ancestors_remain_managed(self) -> None:
+        self.assertEqual(self.run_cli(), 0)
+        name = "deep/nested/assets/prompt.md"
+        source = self.skill / name
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"prompt")
+        with patch.object(sync, "SKILL_FILES", (*sync.SKILL_FILES, name)):
+            self.assertEqual(sync.sync_skill_to_repo(self.repo, "copy", source_root=self.skill), 0)
+            self.assertEqual(sync.sync_skill_to_repo(self.repo, "copy", source_root=self.skill, check=True), 0)
+        self.assertEqual((self.repo / "copy" / name).read_bytes(), b"prompt")
+
+    def test_replace_bytes_posix_modes(self) -> None:
+        dest = self.repo / "asset"
+        with patch.object(os, "name", "posix"), patch.object(os, "chmod") as chmod:
+            with patch.object(os, "umask", return_value=0o027) as umask:
+                sync.replace_bytes(dest, b"new")
+                self.assertEqual(chmod.call_args.args[1], 0o640)
+                self.assertEqual(umask.call_args.args, (0o027,))
+            mode = stat.S_IMODE(dest.lstat().st_mode)
+            sync.replace_bytes(dest, b"changed")
+            self.assertEqual(chmod.call_args.args[1], mode)
+
+    def test_asset_write_failure_preserves_obsolete_files(self) -> None:
+        self.skill.mkdir()
+        (self.skill / "SKILL.md").touch()
+        stale = self.skill / "stale"
+        stale.write_bytes(b"keep")
+        conflict = self.skill / "scripts/run_roadmap.py/child"
+        conflict.mkdir(parents=True)
+        with patch.object(sync, "replace_bytes", side_effect=OSError("write failed")):
+            self.assertEqual(self.run_cli(), 1)
+        self.assertFalse(conflict.exists())
+        self.assertEqual(stale.read_bytes(), b"keep")
+
+    def test_inventory_reloads_under_lock_and_releases_after_failure(self) -> None:
+        self.assertEqual(self.run_cli(), 0)
+        self.inventory.touch()
+        lock = self.repo / ".sync-skills.lock"
+        lock.touch()
+        os.utime(lock, (1, 1))
+        other = "- `other` - concurrent\n"
+        original_delta = sync.inventory_delta
+        def concurrent_delta(path, name):
+            delta = original_delta(path, name)
+            if not self.inventory.read_bytes():
+                self.inventory.write_bytes(other.encode())
+            else:
+                self.assertTrue(lock.is_file())
+            return delta
+
+        with patch.object(sync, "inventory_delta", side_effect=concurrent_delta):
+            self.assertEqual(self.run_cli(), 0)
+        self.assertIn(other, self.inventory.read_text(encoding="utf-8"))
+        self.assertIn("- `roadmap-runner` -", self.inventory.read_text(encoding="utf-8"))
+        self.assertFalse(lock.exists())
+        self.inventory.write_bytes(b"")
+        with patch.object(sync, "replace_bytes", side_effect=OSError("index failed")):
+            self.assertEqual(self.run_cli(), 1)
+        self.assertFalse(lock.exists())
+
+    def test_parent_rechecked_between_mkdir_and_write(self) -> None:
+        self.assertEqual(self.run_cli(), 0)
+        dest = self.skill / "templates/stage_prompt.md"
+        dest.write_bytes(b"unchanged")
+        real_kind = sync.entry_kind
+        swapped = False
+        real_mkdir = Path.mkdir
+
+        def mkdir(path, *args, **kwargs):
+            nonlocal swapped
+            real_mkdir(path, *args, **kwargs)
+            swapped = path == dest.parent
+
+        def kind(path):
+            return "junction" if swapped and path == dest.parent else real_kind(path)
+
+        with patch.object(Path, "mkdir", mkdir), patch.object(sync, "entry_kind", side_effect=kind):
+            self.assertEqual(self.run_cli(), 1)
+        self.assertIn("不是常规目录", self.output.getvalue())
+        self.assertEqual(dest.read_bytes(), b"unchanged")
 
     def test_target_selection_and_invalid_skill_names(self) -> None:
         with patch.dict(os.environ, {"AGENT_SKILLS_REPO": ""}):
@@ -189,7 +292,8 @@ class TestSkillDistribution(unittest.TestCase):
     def test_validator_runs_only_after_sync_and_propagates_failure(self) -> None:
         validator = self.repo / "scripts/validate-skills.ps1"
         with patch.object(subprocess, "run") as run:
-            self.assertEqual(self.run_cli("--validate"), 0)
+            self.assertEqual(self.run_cli("--validate"), 1)
+            self.assertIn(f"未找到目标仓库校验脚本：{validator}", self.output.getvalue())
             validator.parent.mkdir()
             validator.touch()
             self.assertEqual(self.run_cli("--validate", "--dry-run"), 0)
