@@ -5,7 +5,7 @@
 ## 一、定位、技术栈与现状边界
 
 - **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（通过 `PATH` 或 `--agy-bin` 调用）。
-- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 51 项（34 项引擎与配置、17 项分发）。
+- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 58 项（40 项引擎与配置、18 项分发）。
 - **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。
 
 ## 二、命令与快速验证闭环

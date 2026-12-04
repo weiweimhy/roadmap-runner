@@ -146,6 +146,16 @@ def normalize_rel_path(path_str: str) -> str:
     return cleaned
 
 
+def normalize_forbid_path(path_str: str) -> str | None:
+    cleaned = normalize_rel_path(path_str)
+    if not cleaned or cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return None
+    parts = [part for part in cleaned.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -346,9 +356,11 @@ def is_sensitive_path(rel_path: str) -> bool:
 def find_policy_violations(paths: list[str], forbid_paths: list[str]) -> tuple[list[str], list[str]]:
     sensitive_hits: list[str] = []
     forbidden_hits: list[str] = []
-    normalized_forbid = [normalize_rel_path(item).rstrip("/") for item in forbid_paths if item.strip()]
-
-    normalized_forbid = [p.casefold() if os.name == "nt" else p for p in normalized_forbid if p not in ("", ".")]
+    normalized_forbid = [
+        p.casefold() if os.name == "nt" else p
+        for item in forbid_paths
+        if (p := normalize_forbid_path(item)) is not None
+    ]
     for path in paths:
         norm = path.replace("\\", "/")
         if is_sensitive_path(norm):
@@ -728,10 +740,11 @@ def extract_stage_result(stdout_text: str) -> tuple[dict[str, Any] | None, dict[
 
     if str(envelope.get("status", "")).upper() == "ERROR":
         err = str(envelope.get("error") or envelope.get("response") or "agy 返回 ERROR")
+        meta["cli_error"] = err
         return None, meta, err
 
     # 1. 首选本机 agy 实测标准字段 structured_output
-    if "structured_output" in envelope:
+    if envelope.get("structured_output") is not None:
         candidate = envelope["structured_output"]
         if isinstance(candidate, str):
             candidate = _try_parse_json_object(candidate)
@@ -762,7 +775,9 @@ def extract_stage_result(stdout_text: str) -> tuple[dict[str, Any] | None, dict[
 
 
 def run_verify_command(repo: Path, verify_cmd: str, timeout_sec: int = 600) -> ProcessResult:
-    return run_process(repo, verify_cmd, timeout_sec)
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return run_process(repo, verify_cmd, timeout_sec, env=env)
 
 
 def validate_handoff_file(repo: Path, handoff_rel: str) -> tuple[bool, str]:
@@ -770,17 +785,20 @@ def validate_handoff_file(repo: Path, handoff_rel: str) -> tuple[bool, str]:
     if not norm:
         return False, "handoff_doc 为空"
     repo_root = repo.resolve()
-    target = (repo_root / norm).resolve()
+    raw_target = repo_root / norm
+    target = raw_target.resolve()
     try:
-        target.relative_to(repo_root)
+        canonical_rel = target.relative_to(repo_root).as_posix()
     except ValueError:
         return False, f"handoff_doc 越出仓库目录：{handoff_rel}"
+    if raw_target.is_symlink():
+        return False, f"handoff_doc 不能为符号链接：{handoff_rel}"
     if not target.is_file():
-        return False, f"交接文档不存在：{norm}"
+        return False, f"交接文档不存在：{canonical_rel}"
     size = target.stat().st_size
     if size < MIN_HANDOFF_BYTES:
-        return False, f"交接文档内容过短（{size} 字节 < {MIN_HANDOFF_BYTES} 字节）：{norm}"
-    return True, norm
+        return False, f"交接文档内容过短（{size} 字节 < {MIN_HANDOFF_BYTES} 字节）：{canonical_rel}"
+    return True, canonical_rel
 
 
 def build_commit_message(raw_title: str, stage_id: str, handoff_doc: str) -> tuple[str, str]:
@@ -862,8 +880,8 @@ def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[s
                     isinstance(item, str) and item.strip() for item in value
                 )
                 if valid and key == "forbid_paths":
-                    valid = all(normalize_rel_path(item).rstrip("/") not in ("", ".") for item in value)
-                expected = "非空有效字符串组成的数组"
+                    valid = all(normalize_forbid_path(item) is not None for item in value)
+                expected = "非空有效相对路径组成的数组" if key == "forbid_paths" else "非空有效字符串组成的数组"
             case "max_stages":
                 valid = type(value) is int and 1 <= value <= MAX_STAGES_HARD_LIMIT
                 expected = f"1 到 {MAX_STAGES_HARD_LIMIT} 之间的整数"
@@ -894,6 +912,8 @@ def merge_runtime_config(args: argparse.Namespace, config: dict[str, Any]) -> ar
 def check_branch_policy(
     branch: str, protected_branches: list[str], allow_branches: list[str], allow_main: bool
 ) -> str:
+    if branch == "HEAD":
+        return "当前处于游离 HEAD（detached HEAD）状态，请先切换到具体分支后再运行。"
     if branch in protected_branches:
         return f"当前位于项目受保护分支 '{branch}'，禁止自动提交。"
     if branch in PROTECTED_BRANCHES and not allow_main:
@@ -971,6 +991,10 @@ def run_roadmap_pipeline(
             f"--max-stages 必须在 1 到 {MAX_STAGES_HARD_LIMIT} 之间，当前为 {args.max_stages}"
         )
         return 1, report
+    for raw_forbid in args.forbid_path or []:
+        if normalize_forbid_path(raw_forbid) is None:
+            report["stopped_reason"] = f"--forbid-path 必须为仓库内有效相对路径：{raw_forbid}"
+            return 1, report
 
     if not roadmap_path.is_file():
         report["stopped_reason"] = f"未找到 Roadmap 文件：{roadmap_path}"
@@ -1001,7 +1025,11 @@ def run_roadmap_pipeline(
             report["stopped_reason"] = reason
             return 1, report
 
-    initial_changed = get_changed_files(repo)
+    try:
+        initial_changed = get_changed_files(repo)
+    except RuntimeError as exc:
+        report["stopped_reason"] = str(exc)
+        return 1, report
     if initial_changed and not args.dry_run and not args.resume_dirty:
         report["stopped_reason"] = (
             f"启动前工作区不干净（检测到 {len(initial_changed)} 个未提交文件：{', '.join(initial_changed[:5])}）。"
@@ -1024,10 +1052,10 @@ def run_roadmap_pipeline(
         return "", ""
 
     if args.dry_run:
-        meta = parse_roadmap(repo, roadmap_path)
         try:
+            meta = parse_roadmap(repo, roadmap_path)
             resume_reason, _ = reconcile_dirty(meta) if initial_changed else ("", "")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
             report["stopped_reason"] = str(exc)
             return 1, report
         stage = meta.next_stage
@@ -1074,10 +1102,17 @@ def run_roadmap_pipeline(
         report["stopped_reason"] = str(exc)
         return 1, report
 
+    current_stage_id = ""
     try:
         first_stage_dirty_resume = bool(initial_changed and args.resume_dirty)
 
         initial_text = roadmap_path.read_text(encoding="utf-8")
+        if first_stage_dirty_resume:
+            head_snapshot = run_git(repo, ["show", f"HEAD:{roadmap_rel}"])
+            if head_snapshot.returncode == 0:
+                initial_text = head_snapshot.stdout
+            elif head_snapshot.returncode == 124:
+                raise RuntimeError("读取 HEAD Roadmap 超时")
         initial_default_verify_cmd = parse_roadmap_text(repo, roadmap_path, initial_text).default_verify_cmd
         initial_commands = {}
         for match in STAGE_PENDING_RE.finditer(initial_text):
@@ -1085,16 +1120,13 @@ def run_roadmap_pipeline(
             initial_commands[match["id"]] = inline.group(1).strip() if inline else ""
         last_committed_handoff = ""
         for stage_index in range(args.max_stages):
+            current_stage_id = ""
             stage_start_head = get_head_commit(repo)
             roadmap_before_text = roadmap_path.read_text(encoding="utf-8")
             meta = parse_roadmap_text(repo, roadmap_path, roadmap_before_text)
-            try:
-                resume_reason, head_roadmap_text = reconcile_dirty(meta) if first_stage_dirty_resume else ("", "")
-            except RuntimeError as exc:
-                report["overall_status"] = "failed"
-                report["stopped_reason"] = str(exc)
-                return 1, report
+            resume_reason, head_roadmap_text = reconcile_dirty(meta) if first_stage_dirty_resume else ("", "")
             stage = meta.next_stage
+            current_stage_id = stage.stage_id
 
             if stage.state == "blocked_existing":
                 report["overall_status"] = "blocked_existing"
@@ -1246,7 +1278,8 @@ def run_roadmap_pipeline(
                         return 1, report
 
                     # JSON 解析或普通执行失败：若尚未使用定点修复重试机会，给予 1 次修复机会
-                    if not verify_repair_used and proc.returncode == 0 and parsed_payload is None:
+                    cli_is_error = str(cli_meta.get("cli_status", "")).upper() == "ERROR"
+                    if not verify_repair_used and proc.returncode == 0 and parsed_payload is None and not cli_is_error:
                         verify_repair_used = True
                         repair_notice = build_verify_retry_notice(
                             "JSON Schema 结构校验",
@@ -1317,11 +1350,16 @@ def run_roadmap_pipeline(
                         return "", handoff
                     if handoff not in changed:
                         return "", f"交接文档不属于本阶段变更：{handoff}"
-                    if not roadmap_path.is_file() or not is_stage_checked_done(roadmap_path, stage.stage_id):
+                    if not roadmap_path.is_file():
                         return "", f"{roadmap_rel} 中 {stage.stage_id} 尚未勾选为 - [x]"
-                    for other_id in sorted(other_pending_before):
-                        if is_stage_checked_done(roadmap_path, other_id):
-                            return "", f"越界勾选阶段：{other_id}"
+                    try:
+                        if not is_stage_checked_done(roadmap_path, stage.stage_id):
+                            return "", f"{roadmap_rel} 中 {stage.stage_id} 尚未勾选为 - [x]"
+                        for other_id in sorted(other_pending_before):
+                            if is_stage_checked_done(roadmap_path, other_id):
+                                return "", f"越界勾选阶段：{other_id}"
+                    except (OSError, UnicodeDecodeError) as exc:
+                        return "", f"无法读取 {roadmap_rel}：{exc}"
                     return handoff, ""
 
                 handoff_info, gate_msg = check_artifacts(changed_files)
@@ -1423,6 +1461,7 @@ def run_roadmap_pipeline(
                 return 0, report
 
         # 跑满 max_stages 后检查是否恰好全部完成
+        current_stage_id = ""
         final_meta = parse_roadmap(repo, roadmap_path)
         if final_meta.next_stage.state == "blocked_existing":
             report["overall_status"] = "blocked_existing"
@@ -1438,6 +1477,12 @@ def run_roadmap_pipeline(
                 f"{final_meta.next_stage.stage_id}。"
             )
         return 0, report
+    except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+        report["overall_status"] = "failed"
+        if current_stage_id:
+            report["stopped_stage_id"] = current_stage_id
+        report["stopped_reason"] = str(exc)
+        return 1, report
     finally:
         lock.release()
 

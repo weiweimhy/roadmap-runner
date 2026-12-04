@@ -218,8 +218,7 @@ def sync_skill_to_repo(
     # 子项先于父目录删除；文件与目录互换类型时先删后建。
     remove.sort(key=lambda path: (-path.count("/"), path))
     folded = {name.casefold() for name in expected}
-    conflicts = {name for name in remove if name in expected
-                 or (os.name == "nt" and name.casefold() in folded)}
+    conflicts = {name for name in remove if name in expected or name.casefold() in folded}
     pre_remove = []
     post_remove = []
     for name in remove:

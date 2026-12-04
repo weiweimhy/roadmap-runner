@@ -4,7 +4,7 @@
 
 ## 1. 技术栈与双形态边界
 
-- **语言与标准库边界**：Python 3.10+ 纯标准库（核心引擎 `scripts/run_roadmap.py` 仅使用 `argparse`、`ctypes`、`dataclasses`、`datetime`、`fnmatch`、`json`、`os`、`pathlib`、`random`、`re`、`subprocess`、`sys`、`tempfile`、`time`、`typing`）。
+- **语言与标准库边界**：Python 3.10+ 纯标准库（核心引擎 `scripts/run_roadmap.py` 仅使用 `argparse`、`contextlib`、`ctypes`、`dataclasses`、`datetime`、`errno`、`fnmatch`、`json`、`os`、`pathlib`、`random`、`re`、`signal`、`subprocess`、`sys`、`tempfile`、`time`、`typing`、`uuid`）。
 - **测试边界**：Python 标准库 `unittest`（`python -m unittest discover -s tests -v`），通过依赖注入（`agy_executor` / `verify_executor` / `sleep_fn` / `jitter_fn`）实现零外网、零真实等待的确定性测试。
 - **外部工具依赖**：目标环境具备 `git` 与 `agy` CLI（支持通过 `--agy-bin` 替换可执行文件用于自定义环境或模拟测试）。
 - **双形态资产边界**：
@@ -79,7 +79,7 @@ flowchart LR
 
 | `overall_status` | 进程退出码 | 含义 |
 | :--- | :--- | :--- |
-| `all_done` | `0` | Roadmap 无剩余 `- [ ]` 阶段（或 Worker 返回 `all_done`） |
+| `all_done` | `0` | Roadmap 无剩余 `- [ ]` 阶段（若外层已分配待办阶段而 Worker 越权返回 `all_done`，门禁 1 会拒绝并返回 `failed`） |
 | `dry_run` | `0` | `--dry-run` 干跑解析完成，未调用 `agy` |
 | `checkpoint_paused` | `0` | 当前 `[CHECKPOINT]` 阶段已通过门禁并提交，停机等待人工验收 |
 | `max_stages_reached` | `0` | 已达到本轮 `max_stages` 上限，正常收口 |

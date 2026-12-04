@@ -289,6 +289,36 @@ class TestSkillDistribution(unittest.TestCase):
         self.assertEqual(self.run_cli("--check"), 0)
         self.assertIn("scripts", [p.name for p in self.skill.iterdir()])
 
+    def test_case_collision_removes_before_write_cross_platform(self) -> None:
+        self.assertEqual(self.run_cli(), 0)
+        (self.skill / "scripts").rename(self.skill / "Scripts")
+        (self.skill / "SKILL.md").rename(self.skill / "skill.md")
+        events: list[str] = []
+        orig_remove = sync.remove_entries
+        orig_replace = sync.replace_bytes
+
+        def track_remove(root: Path, paths: list[str]) -> None:
+            if paths:
+                events.append(f"remove:{','.join(paths)}")
+            orig_remove(root, paths)
+
+        def track_replace(path: Path, data: bytes) -> None:
+            events.append(f"write:{path.relative_to(self.skill).as_posix()}")
+            orig_replace(path, data)
+
+        with (
+            patch.object(sync, "remove_entries", side_effect=track_remove),
+            patch.object(sync, "replace_bytes", side_effect=track_replace),
+        ):
+            self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(self.run_cli("--check"), 0)
+        self.assertTrue((self.skill / "scripts" / "run_roadmap.py").is_file())
+        self.assertTrue((self.skill / "SKILL.md").is_file())
+        first_write = next(i for i, item in enumerate(events) if item.startswith("write:"))
+        remove_indices = [i for i, item in enumerate(events) if item.startswith("remove:")]
+        self.assertTrue(remove_indices)
+        self.assertTrue(all(i < first_write for i in remove_indices), events)
+
     def test_validator_runs_only_after_sync_and_propagates_failure(self) -> None:
         validator = self.repo / "scripts/validate-skills.ps1"
         with patch.object(subprocess, "run") as run:

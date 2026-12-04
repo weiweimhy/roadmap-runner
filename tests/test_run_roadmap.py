@@ -875,6 +875,140 @@ class TestBatchOne(TempGitRepoMixin, unittest.TestCase):
         self.assertIn("无法启动进程", report["stopped_reason"])
         self.assertIn("returncode: 127", Path(report["log_files"][0]).read_text(encoding="utf-8"))
 
+    def test_commit_failure_returns_report_instead_of_crashing(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        report_path = repo / "out-report.json"
+        orig_commit = rr.commit_stage_changes
+        calls = 0
+
+        def flaky_commit(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("git commit 失败：pre-commit hook rejected")
+            return orig_commit(*args, **kwargs)
+
+        def fake_run_process(work_repo, _cmd, _timeout, *, prompt=None, env=None):
+            stage = "A" if "阶段编号：A" in (prompt or "") else "B"
+            return self.finish(work_repo, stage)
+
+        with (
+            mock.patch.object(rr, "run_process", side_effect=fake_run_process),
+            mock.patch.object(rr, "commit_stage_changes", side_effect=flaky_commit),
+            redirect_stdout(io.StringIO()),
+        ):
+            code = rr.main(["--repo", str(repo), "--max-stages", "2", "--report-json", str(report_path)])
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["overall_status"], "failed")
+        self.assertEqual(len(report["stages_committed"]), 1)
+        self.assertEqual(report["stages_committed"][0]["stage_id"], "A")
+        self.assertEqual(report["stopped_stage_id"], "B")
+        self.assertIn("pre-commit hook rejected", report["stopped_reason"])
+
+    def test_verify_command_injects_utf8_io_encoding(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        cmd = f'"{sys.executable}" -c "print(\'中文验证输出\')"'
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            result = rr.run_verify_command(repo, cmd, timeout_sec=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("中文验证输出", result.stdout)
+        self.assertNotIn("\ufffd", result.stdout)
+
+    def test_forbid_paths_reject_leading_slash_and_traversal(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        for bad in ("/deploy/", "../outside", "deploy/../secret", "C:/deploy"):
+            with self.subTest(bad=bad):
+                (repo / ".roadmap-runner.json").write_text(json.dumps({"forbid_paths": [bad]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "forbid_paths"):
+                    rr.load_repo_config(repo)
+                (repo / ".roadmap-runner.json").unlink()
+                code, report = rr.run_roadmap_pipeline(self.build_args(repo, dry_run=True, forbid_path=[bad]))
+                self.assertEqual(code, 1)
+                self.assertIn("--forbid-path", report["stopped_reason"])
+        self.assertEqual(
+            rr.find_policy_violations(["deploy/sub/a.yaml"], ["./deploy//sub/"]),
+            ([], ["deploy/sub/a.yaml"]),
+        )
+
+    def test_handoff_path_canonicalized_and_rejects_symlink(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+
+        def worker(work_repo, *_args):
+            self.finish(work_repo, "A")
+            payload = _make_valid_payload("A", "docs//handoff/../handoff/A.md")
+            return rr.ProcessResult(0, _wrap_agy_envelope(payload), "")
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=worker)
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual(report["stages_committed"][0]["handoff_doc"], "docs/handoff/A.md")
+
+        with mock.patch.object(Path, "is_symlink", return_value=True):
+            ok, msg = rr.validate_handoff_file(repo, "docs/handoff/A.md")
+        self.assertFalse(ok)
+        self.assertIn("符号链接", msg)
+
+    def test_extract_stage_result_error_response_and_null_structured_output(self):
+        valid = _make_valid_payload("A", "docs/handoff/A.md")
+        null_env = json.dumps({"status": "SUCCESS", "structured_output": None, "response": json.dumps(valid)})
+        parsed, _, err = rr.extract_stage_result(null_env)
+        self.assertEqual(err, "")
+        self.assertEqual(parsed, valid)
+
+        repo = self.create_temp_repo(self.ROADMAP)
+        calls = 0
+
+        def auth_error_in_response(*_args):
+            nonlocal calls
+            calls += 1
+            return rr.ProcessResult(0, json.dumps({"status": "ERROR", "response": "401 Unauthorized"}), "")
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=auth_error_in_response)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, 1)
+        self.assertIn("0 重试硬停机", report["stopped_reason"])
+
+        calls = 0
+
+        def generic_error_exit_zero(*_args):
+            nonlocal calls
+            calls += 1
+            return rr.ProcessResult(0, json.dumps({"status": "ERROR", "error": "internal runtime error"}), "")
+
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=generic_error_exit_zero)
+        self.assertEqual(code2, 1)
+        self.assertEqual(calls, 1)
+        self.assertIn("fatal_other", report2["stopped_reason"])
+
+    def test_resume_dirty_locks_verify_baseline_from_head_and_blocks_detached_head(self):
+        roadmap = "默认验证命令：`orig-default`\n- [ ] **A** first | 验收：`orig-a`\n- [ ] **B** second | 验收：`orig-b`\n"
+        repo = self.create_temp_repo(roadmap)
+        # 模拟上一轮脏工作区篡改默认和行内验证命令（但未提交）
+        (repo / "docs/Roadmap.md").write_text(
+            "默认验证命令：`tampered`\n- [ ] **A** first | 验收：`tampered-a`\n- [ ] **B** second | 验收：`tampered-b`\n",
+            encoding="utf-8",
+        )
+        verify = mock.Mock(return_value=rr.ProcessResult(0, "", ""))
+
+        def worker(work_repo, _cmd, prompt, *_args):
+            stage = "A" if "阶段编号：A" in prompt else "B"
+            return self.finish(work_repo, stage)
+
+        code, report = rr.run_roadmap_pipeline(
+            self.build_args(repo, resume_dirty=True, max_stages=2),
+            agy_executor=worker,
+            verify_executor=verify,
+        )
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual([c.args[1] for c in verify.call_args_list], ["orig-a", "orig-b"])
+
+        # detached HEAD 必须被拦截
+        self._git(repo, "checkout", "--detach", "HEAD")
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=self.fail)
+        self.assertEqual(code2, 1)
+        self.assertIn("detached HEAD", report2["stopped_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
