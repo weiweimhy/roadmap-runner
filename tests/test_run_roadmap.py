@@ -1,0 +1,475 @@
+"""roadmap-runner 单元测试与真实临时 Git 仓库故障演练测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "scripts"))
+
+import run_roadmap as rr  # noqa: E402
+
+
+def _make_valid_payload(
+    stage_id: str,
+    handoff_doc: str,
+    *,
+    status: str = "done",
+    commit_message: str = "feat(core): 完成阶段实现",
+    blocker_reason: str = "",
+) -> dict[str, object]:
+    return {
+        "status": status,
+        "stage_id": stage_id,
+        "summary": f"已完成 {stage_id} 并通过验证。",
+        "handoff_doc": handoff_doc,
+        "changed_files": ["src/app.py", handoff_doc, "docs/Roadmap.md"],
+        "verify_commands": [{"cmd": "python -c \"print('ok')\"", "passed": True}],
+        "commit_message": commit_message,
+        "blocker_reason": blocker_reason,
+    }
+
+
+def _wrap_agy_envelope(payload: dict[str, object], total_tokens: int = 1234) -> str:
+    return json.dumps(
+        {
+            "conversation_id": "conv-test-001",
+            "status": "SUCCESS",
+            "response": "done",
+            "duration_seconds": 1.5,
+            "num_turns": 2,
+            "structured_output": payload,
+            "usage": {"input_tokens": 1000, "output_tokens": 234, "total_tokens": total_tokens},
+        },
+        ensure_ascii=False,
+    )
+
+
+def _sample_handoff_text(stage_id: str) -> str:
+    return (
+        f"# {stage_id} 阶段交接：功能实现\n\n"
+        "- 日期：2026-12-04\n"
+        "- 状态：DONE\n\n"
+        "## 1. 本阶段结果摘要\n"
+        "- 已完成本阶段核心功能与配套测试验证，无未验证假设。\n\n"
+        "## 2. 交接给下一阶段\n"
+        "- 下一阶段可直接沿用当前接口继续扩展。\n"
+    )
+
+
+class TempGitRepoMixin:
+    def create_temp_repo(self, roadmap_content: str, branch: str = "feat/auto") -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.name", "Roadmap Tester")
+        self._git(repo, "config", "user.email", "tester@example.com")
+
+        (repo / "docs" / "specs").mkdir(parents=True, exist_ok=True)
+        (repo / "docs" / "architecture.md").write_text("# 架构契约\n\n- 仅标准库\n", encoding="utf-8")
+        (repo / "docs" / "specs" / "M1-S1-init.md").write_text("# M1-S1 Spec\n", encoding="utf-8")
+        (repo / "docs" / "Roadmap.md").write_text(roadmap_content, encoding="utf-8")
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-m", "chore: 初始化测试仓库")
+        if branch != "main":
+            self._git(repo, "checkout", "-b", branch)
+        return repo
+
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def build_args(self, repo: Path, **overrides: object) -> rr.argparse.Namespace:
+        parser = rr.build_arg_parser()
+        cli_args = ["--repo", str(repo)]
+        args = parser.parse_args(cli_args)
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+
+class TestParsersAndPolicies(unittest.TestCase):
+    def test_parse_roadmap_skips_done_and_cancelled_and_parses_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "architecture.md").write_text("# arch\n", encoding="utf-8")
+            roadmap = repo / "docs" / "Roadmap.md"
+            roadmap.write_text(
+                "# Roadmap\n\n"
+                "- 全局契约：[architecture.md](architecture.md)\n"
+                "- 默认验证命令：`python -m unittest`\n\n"
+                "- [x] **M1-S1** 已完成阶段\n"
+                "- [-] **M1-S2** 已取消阶段\n"
+                "- [ ] **M1-S3** 核心业务 [CHECKPOINT] | Spec：[M1-S3](specs/M1-S3.md) | 验收：`python -c \"assert 1\"`\n",
+                encoding="utf-8",
+            )
+            meta = rr.parse_roadmap(repo, roadmap)
+            self.assertEqual(meta.default_verify_cmd, "python -m unittest")
+            self.assertEqual(meta.architecture_path, "docs/architecture.md")
+            self.assertEqual(meta.next_stage.state, "pending")
+            self.assertEqual(meta.next_stage.stage_id, "M1-S3")
+            self.assertTrue(meta.next_stage.is_checkpoint)
+            self.assertFalse(meta.next_stage.is_plan)
+            self.assertEqual(meta.next_stage.spec_path, "docs/specs/M1-S3.md")
+            self.assertEqual(meta.next_stage.verify_cmd, 'python -c "assert 1"')
+
+    def test_parse_roadmap_stops_on_existing_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs").mkdir()
+            roadmap = repo / "docs" / "Roadmap.md"
+            roadmap.write_text(
+                "- [!] **M1-S1** 存在歧义阻塞\n"
+                "- [ ] **M1-S2** 下一阶段\n",
+                encoding="utf-8",
+            )
+            meta = rr.parse_roadmap(repo, roadmap)
+            self.assertEqual(meta.next_stage.state, "blocked_existing")
+            self.assertEqual(meta.next_stage.stage_id, "M1-S1")
+
+    def test_is_stage_checked_done_handles_exact_id_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roadmap = Path(tmp) / "Roadmap.md"
+            roadmap.write_text(
+                "- [x] **M1-S10** 第十阶段\n"
+                "- [ ] **M1-S1** 第一阶段\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(rr.is_stage_checked_done(roadmap, "M1-S10"))
+            self.assertFalse(rr.is_stage_checked_done(roadmap, "M1-S1"))
+
+    def test_sensitive_and_forbidden_path_checks(self) -> None:
+        paths = [
+            ".env",
+            "backend/.env.local",
+            ".env.example",
+            "config/.env.template",
+            "certs/server.key",
+            "secrets/oauth_creds.json",
+            "deploy/prod.yaml",
+            "src/main.py",
+        ]
+        sensitive, forbidden = rr.find_policy_violations(paths, ["deploy/"])
+        self.assertEqual(
+            sensitive,
+            [".env", "backend/.env.local", "certs/server.key", "secrets/oauth_creds.json"],
+        )
+        self.assertEqual(forbidden, ["deploy/prod.yaml"])
+
+    def test_extract_stage_result_supports_envelope_and_rejects_extra_fields(self) -> None:
+        payload = _make_valid_payload("M1-S1", "docs/handoff/M1-S1.md")
+        raw = _wrap_agy_envelope(payload, total_tokens=4567)
+        parsed, meta, err = rr.extract_stage_result(raw)
+        self.assertEqual(err, "")
+        self.assertEqual(parsed, payload)
+        self.assertEqual(meta["conversation_id"], "conv-test-001")
+        self.assertEqual(meta["usage"]["total_tokens"], 4567)
+
+        bad_payload = dict(payload)
+        bad_payload["unexpected"] = True
+        bad_parsed, _, bad_err = rr.extract_stage_result(_wrap_agy_envelope(bad_payload))
+        self.assertIsNone(bad_parsed)
+        self.assertIn("额外字段", bad_err)
+
+    def test_build_agy_command_omits_dash_p_for_stdin_mode(self) -> None:
+        cmd = rr.build_agy_command(
+            agy_bin="agy",
+            schema_path=Path("schema.json"),
+            timeout_sec=900,
+            mode="accept-edits",
+            model="gemini-4-hydrogen-low",
+            effort="high",
+            dangerously_skip_permissions=False,
+        )
+        self.assertNotIn("-p", cmd)
+        self.assertNotIn("--print", cmd)
+        self.assertIn("--output-format", cmd)
+        self.assertIn("--json-schema", cmd)
+        self.assertIn("--disable-slash-commands", cmd)
+
+
+class TestPipelineAndFailureDrills(TempGitRepoMixin, unittest.TestCase):
+    STANDARD_ROADMAP = (
+        "# 测试项目 Roadmap\n\n"
+        "- 全局契约：[architecture.md](architecture.md)\n"
+        "- 默认验证命令：`python -c \"import sys; sys.exit(0)\"`\n\n"
+        "- [ ] **M1-S1** 基础模块实现 | Spec：[M1-S1](specs/M1-S1-init.md)\n"
+        "- [ ] **M1-S2** 核心闭环 [CHECKPOINT] | 验收：`python -c \"print('ok')\"`\n"
+        "- [ ] **M1-S3** 后续打磨\n"
+    )
+
+    def test_dry_run_renders_prompt_without_calling_agy(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+        called = False
+
+        def fake_agy(*_args: object) -> rr.ProcessResult:
+            nonlocal called
+            called = True
+            raise AssertionError("dry-run 不得调用 agy")
+
+        args = self.build_args(repo, dry_run=True)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=fake_agy)
+        self.assertEqual(code, 0)
+        self.assertFalse(called)
+        self.assertEqual(report["overall_status"], "dry_run")
+        self.assertIn("M1-S1", report["rendered_prompt"])
+        self.assertIn("docs/specs/M1-S1-init.md", report["rendered_prompt"])
+
+    def test_happy_path_commits_and_pauses_at_checkpoint(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+        seen_envs: list[str] = []
+
+        def fake_agy(
+            work_repo: Path,
+            _cmd: list[str],
+            prompt: str,
+            _timeout: int,
+            env: dict[str, str],
+        ) -> rr.ProcessResult:
+            seen_envs.append(env.get("ROADMAP_RUNNER_ACTIVE", ""))
+            stage_id = "M1-S1" if "阶段编号：M1-S1" in prompt else "M1-S2"
+            handoff_rel = f"docs/handoff/{stage_id}-done.md"
+            (work_repo / handoff_rel).parent.mkdir(parents=True, exist_ok=True)
+            (work_repo / handoff_rel).write_text(_sample_handoff_text(stage_id), encoding="utf-8")
+            (work_repo / "src" / f"{stage_id}.py").write_text("OK = True\n", encoding="utf-8")
+
+            roadmap_file = work_repo / "docs" / "Roadmap.md"
+            content = roadmap_file.read_text(encoding="utf-8")
+            roadmap_file.write_text(
+                content.replace(f"- [ ] **{stage_id}**", f"- [x] **{stage_id}**"),
+                encoding="utf-8",
+            )
+            payload = _make_valid_payload(
+                stage_id,
+                handoff_rel,
+                commit_message=f"feat(stage): 完成 {stage_id}",
+            )
+            return rr.ProcessResult(returncode=0, stdout=_wrap_agy_envelope(payload), stderr="")
+
+        args = self.build_args(repo, max_stages=5)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=fake_agy)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["overall_status"], "checkpoint_paused")
+        self.assertEqual(len(report["stages_committed"]), 2)
+        self.assertEqual(seen_envs, ["1", "1"])
+        self.assertEqual(rr.get_changed_files(repo), [])
+
+        last_commit_msg = self._git(repo, "log", "-1", "--pretty=%B")
+        self.assertIn("feat(stage): 完成 M1-S2", last_commit_msg)
+        self.assertIn("Stage: M1-S2", last_commit_msg)
+        self.assertIn("Handoff: docs/handoff/M1-S2-done.md", last_commit_msg)
+        self.assertIn("Runner: roadmap-runner", last_commit_msg)
+
+        # 确认锁文件已清理
+        self.assertFalse((rr.get_git_dir(repo) / "roadmap-runner.lock").exists())
+
+    def test_drill_1_verify_failure_retries_once_then_stops_without_commit(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+        prompts_received: list[str] = []
+
+        def fake_agy(
+            work_repo: Path,
+            _cmd: list[str],
+            prompt: str,
+            _timeout: int,
+            _env: dict[str, str],
+        ) -> rr.ProcessResult:
+            prompts_received.append(prompt)
+            handoff_rel = "docs/handoff/M1-S1-init.md"
+            (work_repo / handoff_rel).parent.mkdir(parents=True, exist_ok=True)
+            (work_repo / handoff_rel).write_text(_sample_handoff_text("M1-S1"), encoding="utf-8")
+            (work_repo / "src" / "broken.py").write_text("BROKEN = True\n", encoding="utf-8")
+            roadmap_file = work_repo / "docs" / "Roadmap.md"
+            roadmap_file.write_text(
+                roadmap_file.read_text(encoding="utf-8").replace("- [ ] **M1-S1**", "- [x] **M1-S1**"),
+                encoding="utf-8",
+            )
+            payload = _make_valid_payload("M1-S1", handoff_rel)
+            return rr.ProcessResult(returncode=0, stdout=_wrap_agy_envelope(payload), stderr="")
+
+        def always_fail_verify(_repo: Path, _cmd: str, _timeout: int) -> rr.ProcessResult:
+            return rr.ProcessResult(returncode=1, stdout="", stderr="AssertionError: expected 2 got 1")
+
+        before_head = self._git(repo, "rev-parse", "HEAD")
+        args = self.build_args(repo, max_stages=1)
+        code, report = rr.run_roadmap_pipeline(
+            args,
+            agy_executor=fake_agy,
+            verify_executor=always_fail_verify,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(len(prompts_received), 2)
+        self.assertIn("AssertionError: expected 2 got 1", prompts_received[1])
+        self.assertIn("两轮止损", report["stopped_reason"])
+        # 严禁提交，改动必须保留在工作区
+        self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_head)
+        self.assertTrue(rr.get_changed_files(repo))
+
+    def test_drill_2_existing_blocked_stage_refuses_to_advance(self) -> None:
+        blocked_roadmap = (
+            "# Roadmap\n\n"
+            "- [!] **M1-S1** 存在人工决策阻塞\n"
+            "- [ ] **M1-S2** 下一阶段\n"
+        )
+        repo = self.create_temp_repo(blocked_roadmap)
+        args = self.build_args(repo, max_stages=2)
+        code, report = rr.run_roadmap_pipeline(
+            args,
+            agy_executor=lambda *_a: (_ for _ in ()).throw(AssertionError("存在阻塞时不得调用 agy")),
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(report["overall_status"], "blocked_existing")
+
+    def test_drill_3_sensitive_file_blocks_commit(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+
+        def fake_agy_with_secret(
+            work_repo: Path,
+            _cmd: list[str],
+            _prompt: str,
+            _timeout: int,
+            _env: dict[str, str],
+        ) -> rr.ProcessResult:
+            handoff_rel = "docs/handoff/M1-S1-init.md"
+            (work_repo / handoff_rel).parent.mkdir(parents=True, exist_ok=True)
+            (work_repo / handoff_rel).write_text(_sample_handoff_text("M1-S1"), encoding="utf-8")
+            # 故意在子目录写入敏感文件，验证 -uall 能抓到
+            (work_repo / "nested").mkdir(exist_ok=True)
+            (work_repo / "nested" / ".env.local").write_text("SECRET=123\n", encoding="utf-8")
+            roadmap_file = work_repo / "docs" / "Roadmap.md"
+            roadmap_file.write_text(
+                roadmap_file.read_text(encoding="utf-8").replace("- [ ] **M1-S1**", "- [x] **M1-S1**"),
+                encoding="utf-8",
+            )
+            payload = _make_valid_payload("M1-S1", handoff_rel)
+            return rr.ProcessResult(returncode=0, stdout=_wrap_agy_envelope(payload), stderr="")
+
+        before_head = self._git(repo, "rev-parse", "HEAD")
+        args = self.build_args(repo, max_stages=1)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=fake_agy_with_secret)
+        self.assertEqual(code, 1)
+        self.assertIn("敏感文件红线", report["stopped_reason"])
+        self.assertIn("nested/.env.local", report["stopped_reason"])
+        self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_head)
+
+    def test_drill_4_transient_429_retries_with_dirty_workspace_notice(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+        sleep_calls: list[float] = []
+        prompts: list[str] = []
+
+        def flaky_agy(
+            work_repo: Path,
+            _cmd: list[str],
+            prompt: str,
+            _timeout: int,
+            _env: dict[str, str],
+        ) -> rr.ProcessResult:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                # 模拟跑到一半写下半成品后遇到 429
+                (work_repo / "src" / "partial.py").write_text("# half written\n", encoding="utf-8")
+                return rr.ProcessResult(returncode=1, stdout="", stderr="HTTP 429 Too Many Requests")
+
+            handoff_rel = "docs/handoff/M1-S1-init.md"
+            (work_repo / handoff_rel).parent.mkdir(parents=True, exist_ok=True)
+            (work_repo / handoff_rel).write_text(_sample_handoff_text("M1-S1"), encoding="utf-8")
+            (work_repo / "src" / "partial.py").write_text("COMPLETED = True\n", encoding="utf-8")
+            roadmap_file = work_repo / "docs" / "Roadmap.md"
+            roadmap_file.write_text(
+                roadmap_file.read_text(encoding="utf-8").replace("- [ ] **M1-S1**", "- [x] **M1-S1**"),
+                encoding="utf-8",
+            )
+            payload = _make_valid_payload("M1-S1", handoff_rel)
+            return rr.ProcessResult(returncode=0, stdout=_wrap_agy_envelope(payload), stderr="")
+
+        args = self.build_args(repo, max_stages=1)
+        code, report = rr.run_roadmap_pipeline(
+            args,
+            agy_executor=flaky_agy,
+            sleep_fn=sleep_calls.append,
+            jitter_fn=lambda: 0.0,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(sleep_calls, [30.0])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("重试接续提醒", prompts[1])
+        self.assertIn("src/partial.py", prompts[1])
+        self.assertEqual(len(report["stages_committed"]), 1)
+
+    def test_drill_5_fatal_auth_and_timeout_do_not_retry(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP)
+        calls = 0
+
+        def auth_fail_agy(*_a: object) -> rr.ProcessResult:
+            nonlocal calls
+            calls += 1
+            return rr.ProcessResult(returncode=1, stdout="", stderr="401 Unauthorized: token expired")
+
+        args = self.build_args(repo, max_stages=1)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=auth_fail_agy)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, 1)
+        self.assertIn("0 重试硬停机", report["stopped_reason"])
+
+        timeout_calls = 0
+
+        def timeout_agy(*_a: object) -> rr.ProcessResult:
+            nonlocal timeout_calls
+            timeout_calls += 1
+            return rr.ProcessResult(returncode=124, stdout="", stderr="timed out", timed_out=True)
+
+        code2, report2 = rr.run_roadmap_pipeline(args, agy_executor=timeout_agy)
+        self.assertEqual(code2, 1)
+        self.assertEqual(timeout_calls, 1)
+        self.assertIn("超时", report2["stopped_reason"])
+
+    def test_protected_branch_and_repo_lock(self) -> None:
+        repo = self.create_temp_repo(self.STANDARD_ROADMAP, branch="main")
+        args = self.build_args(repo, max_stages=1, allow_main=False)
+        code, report = rr.run_roadmap_pipeline(args)
+        self.assertEqual(code, 1)
+        self.assertIn("受保护分支", report["stopped_reason"])
+
+        # 并发锁测试：存活 PID 拒绝，陈旧 PID 自动清理接管
+        git_dir = rr.get_git_dir(repo)
+        lock1 = rr.RepoLock(git_dir)
+        lock1.acquire()
+        try:
+            lock2 = rr.RepoLock(git_dir)
+            with self.assertRaises(RuntimeError):
+                lock2.acquire()
+        finally:
+            lock1.release()
+
+        # 写入一个不存在的死 PID，验证自动接管
+        (git_dir / "roadmap-runner.lock").write_text(
+            json.dumps({"pid": 99999999, "started_at": "2020-01-01T00:00:00"}),
+            encoding="utf-8",
+        )
+        lock3 = rr.RepoLock(git_dir)
+        with lock3:
+            self.assertTrue((git_dir / "roadmap-runner.lock").exists())
+        self.assertFalse((git_dir / "roadmap-runner.lock").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

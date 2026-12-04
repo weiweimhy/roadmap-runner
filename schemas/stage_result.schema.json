@@ -1,0 +1,65 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "stage_id",
+    "summary",
+    "handoff_doc",
+    "changed_files",
+    "verify_commands",
+    "commit_message",
+    "blocker_reason"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["done", "blocked", "all_done"],
+      "description": "本阶段执行结论：done=已完成并通过验证；blocked=遇到阻塞需人工介入；all_done=无剩余可执行阶段"
+    },
+    "stage_id": {
+      "type": "string",
+      "description": "本阶段唯一编号，如 M1-S2"
+    },
+    "summary": {
+      "type": "string",
+      "description": "3 句话以内的本阶段完成或阻塞摘要"
+    },
+    "handoff_doc": {
+      "type": "string",
+      "description": "本阶段写入的交接文档相对路径，例如 docs/handoff/M1-S2-queue.md；status=all_done 时可为空字符串"
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "本阶段新增或修改的相对文件路径列表"
+    },
+    "verify_commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cmd", "passed"],
+        "properties": {
+          "cmd": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "description": "本阶段实际执行过的验证命令及真实通过状态"
+    },
+    "commit_message": {
+      "type": "string",
+      "description": "符合仓库规范的单行中文 Conventional Commit 标题，如 feat(queue): 实现任务队列状态机"
+    },
+    "blocker_reason": {
+      "type": "string",
+      "description": "当 status=blocked 时必填，详述阻塞原因与待人工决策选项；否则为空字符串"
+    }
+  }
+}
