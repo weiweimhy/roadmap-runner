@@ -1391,6 +1391,27 @@ class TestRoadmapLint(TempGitRepoMixin, unittest.TestCase):
         self.assertEqual(code_n, 0)
         self.assertIn("no_stages_found", {i["code"] for i in report_n["lint"]["issues"]})
 
+    def test_recursion_env_guards_block_execution_but_allow_lint(self) -> None:
+        roadmap = "# Roadmap\n\n- 默认验证命令：`pytest -q`\n- [ ] **S1** 初始阶段\n"
+        repo = self.create_temp_repo(roadmap)
+
+        with mock.patch.dict(os.environ, {"ROADMAP_RUNNER_ACTIVE": "1"}, clear=False):
+            code_run, report_run = rr.run_roadmap_pipeline(self.build_args(repo, dry_run=True))
+            self.assertEqual(code_run, 1)
+            self.assertIn("ROADMAP_RUNNER_ACTIVE=1", report_run["stopped_reason"])
+            code_lint, report_lint = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+            self.assertEqual(code_lint, 0, report_lint)
+
+        with mock.patch.dict(os.environ, {"CROSS_AGENT_DEPTH": "1"}, clear=False):
+            code_cross, report_cross = rr.run_roadmap_pipeline(self.build_args(repo, dry_run=True))
+            self.assertEqual(code_cross, 1)
+            self.assertIn("CROSS_AGENT_DEPTH=1", report_cross["stopped_reason"])
+
+        with mock.patch.dict(os.environ, {"CROSS_AGENT_DEPTH": "invalid"}, clear=False):
+            code_bad, report_bad = rr.run_roadmap_pipeline(self.build_args(repo, dry_run=True))
+            self.assertEqual(code_bad, 1)
+            self.assertIn("CROSS_AGENT_DEPTH=invalid", report_bad["stopped_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

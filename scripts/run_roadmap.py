@@ -1533,6 +1533,24 @@ def run_roadmap_pipeline(
         "elapsed_seconds": 0.0,
     }
 
+    if not getattr(args, "lint", False):
+        if os.environ.get("ROADMAP_RUNNER_ACTIVE") == "1":
+            report["stopped_reason"] = (
+                "防递归拦截：检测到 ROADMAP_RUNNER_ACTIVE=1，严禁在自动推进 Worker 内再次启动 roadmap-runner。"
+            )
+            return 1, report
+        raw_cross_depth = os.environ.get("CROSS_AGENT_DEPTH", "").strip()
+        if raw_cross_depth:
+            try:
+                cross_depth = int(raw_cross_depth)
+            except ValueError:
+                cross_depth = 1
+            if cross_depth >= 1:
+                report["stopped_reason"] = (
+                    f"防递归拦截：检测到 CROSS_AGENT_DEPTH={raw_cross_depth}，严禁被跨 Agent 委派的 Worker 启动 roadmap-runner。"
+                )
+                return 1, report
+
     if not repo.is_dir():
         report["stopped_reason"] = f"目标仓库目录不存在：{repo}"
         return 1, report
