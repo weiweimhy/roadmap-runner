@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -137,6 +138,30 @@ class TestParsersAndPolicies(unittest.TestCase):
             self.assertFalse(meta.next_stage.is_plan)
             self.assertEqual(meta.next_stage.spec_path, "docs/specs/M1-S3.md")
             self.assertEqual(meta.next_stage.verify_cmd, 'python -c "assert 1"')
+
+    def test_parse_roadmap_supports_english_keywords(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "arch.md").write_text("# Architecture\n", encoding="utf-8")
+            roadmap = repo / "docs" / "Roadmap.md"
+            roadmap.write_text(
+                "# Project Roadmap\n\n"
+                "- Architecture: [arch.md](arch.md)\n"
+                "- Default Verify: `pytest -q`\n\n"
+                "- [x] **M1-S1** Bootstrap\n"
+                "- [ ] **M1-S2** [PLAN] Draft M2 specs | spec: [M1-S2](specs/M1-S2.md) | Verify: `python -m unittest`\n",
+                encoding="utf-8",
+            )
+            meta = rr.parse_roadmap(repo, roadmap)
+            self.assertEqual(meta.default_verify_cmd, "pytest -q")
+            self.assertEqual(meta.architecture_path, "docs/arch.md")
+            self.assertEqual(meta.next_stage.state, "pending")
+            self.assertEqual(meta.next_stage.stage_id, "M1-S2")
+            self.assertTrue(meta.next_stage.is_plan)
+            self.assertFalse(meta.next_stage.is_checkpoint)
+            self.assertEqual(meta.next_stage.spec_path, "docs/specs/M1-S2.md")
+            self.assertEqual(meta.next_stage.verify_cmd, "python -m unittest")
 
     def test_parse_roadmap_stops_on_existing_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +642,238 @@ class TestPipelineAndFailureDrills(TempGitRepoMixin, unittest.TestCase):
         with lock3:
             self.assertTrue((git_dir / "roadmap-runner.lock").exists())
         self.assertFalse((git_dir / "roadmap-runner.lock").exists())
+
+
+class TestBatchOne(TempGitRepoMixin, unittest.TestCase):
+    ROADMAP = "- [ ] **A** first\n- [ ] **B** second\n"
+
+    def finish(self, repo, stage="A"):
+        roadmap = repo / "docs/Roadmap.md"
+        roadmap.write_text(roadmap.read_text(encoding="utf-8").replace(
+            f"[ ] **{stage}**", f"[x] **{stage}**"), encoding="utf-8")
+        handoff = f"docs/handoff/{stage}.md"
+        (repo / handoff).parent.mkdir(exist_ok=True)
+        (repo / handoff).write_text(_sample_handoff_text(stage), encoding="utf-8")
+        return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(stage, handoff)), "")
+
+    def test_resume_reconciles_preview_and_execution(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        result = self.finish(repo)
+        args = self.build_args(repo, dry_run=True, max_stages=1)
+        code, preview = rr.run_roadmap_pipeline(args)
+        self.assertEqual((code, preview["next_stage"]["stage_id"]), (0, "A"))
+        self.assertIn("已提前勾选但尚未提交", preview["rendered_prompt"])
+        args.dry_run, args.resume_dirty = False, True
+        worker = mock.Mock(return_value=result)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=worker)
+        self.assertEqual(code, 0, report)
+        self.assertIn("已提前勾选但尚未提交", worker.call_args.args[2])
+        record, = report["stages_committed"]
+        self.assertIsNone(record["verify_passed"])
+        self.assertEqual(record["verify_status"], "skipped")
+
+    def test_verify_side_effects_rechecked_before_commit(self):
+        for action, expected in (("secret", "敏感文件"), ("handoff", "过短"), ("uncheck", "尚未勾选"),
+                                 ("extra", "越界勾选"), ("branch", "启动分支"), ("head", "HEAD"),
+                                 ("forbidden", "禁改目录")):
+            with self.subTest(action=action):
+                repo = self.create_temp_repo(self.ROADMAP)
+                args = self.build_args(repo, verify_cmd="check", forbid_path=["deploy"])
+                def verify(*_args):
+                    roadmap = repo / "docs/Roadmap.md"
+                    if action == "secret":
+                        (repo / ".envrc").touch()
+                    elif action == "handoff":
+                        (repo / "docs/handoff/A.md").write_bytes(b"")
+                    elif action == "uncheck":
+                        roadmap.write_text(self.ROADMAP, encoding="utf-8")
+                    elif action == "extra":
+                        roadmap.write_text(self.ROADMAP.replace("[ ]", "[x]"), encoding="utf-8")
+                    elif action == "branch":
+                        self._git(repo, "switch", "-c", "other")
+                    elif action == "head":
+                        self._git(repo, "commit", "--allow-empty", "-m", "unexpected")
+                    else:
+                        (repo / "deploy").touch()
+                    return rr.ProcessResult(0, "", "")
+                code, report = rr.run_roadmap_pipeline(args, agy_executor=lambda *_: self.finish(repo),
+                                                       verify_executor=verify)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, report["stopped_reason"])
+                self.assertEqual(report["stages_committed"], [])
+
+    def test_worker_cannot_finish_other_stages_or_reuse_handoff(self):
+        for action, expected in (("all_done", "all_done"), ("extra", "越界勾选"),
+                                 ("old", "不属于本阶段"), ("commit", "HEAD")):
+            with self.subTest(action=action):
+                repo = self.create_temp_repo(self.ROADMAP)
+                old = repo / "docs/old.md"
+                old.write_text(_sample_handoff_text("old"), encoding="utf-8")
+                self._git(repo, "add", ".")
+                self._git(repo, "commit", "-m", "previous handoff")
+                def worker(*_args):
+                    self.finish(repo)
+                    if action == "commit":
+                        self._git(repo, "commit", "--allow-empty", "-m", "worker")
+                    if action == "extra":
+                        self.finish(repo, "B")
+                    handoff = "docs/old.md" if action == "old" else "docs/handoff/A.md"
+                    status = "all_done" if action == "all_done" else "done"
+                    return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(
+                        "A", handoff, status=status)), "")
+                code, report = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=worker)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, report["stopped_reason"])
+
+    def test_initial_commands_and_previous_committed_handoff(self):
+        roadmap = "默认验证命令：`original`\n" + self.ROADMAP.replace("second", "second 验收：`inline`")
+        repo = self.create_temp_repo(roadmap)
+        def worker(repo, _cmd, prompt, *_args):
+            path = repo / "docs/Roadmap.md"
+            if "[x] **A**" not in path.read_text(encoding="utf-8"):
+                path.write_text(roadmap.replace("original", "changed").replace("inline", "changed")
+                                + "- [ ] **C** third\n", encoding="utf-8")
+                result = self.finish(repo)
+                decoy = repo / "docs/handoff/newest.md"
+                decoy.touch()
+                os.utime(decoy, (2000000000, 2000000000))
+                return result
+            if "[x] **B**" not in path.read_text(encoding="utf-8"):
+                self.assertIn("docs/handoff/A.md", prompt)
+                self.assertNotIn("docs/handoff/newest.md", prompt)
+                return self.finish(repo, "B")
+            return self.finish(repo, "C")
+        verify = mock.Mock(return_value=rr.ProcessResult(0, "", ""))
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=worker, verify_executor=verify)
+        self.assertEqual(code, 0, report)
+        self.assertEqual([c.args[1] for c in verify.call_args_list], ["original", "inline", "original"])
+        self.assertTrue(all(r["verify_status"] == "passed" for r in report["stages_committed"]))
+
+    def test_last_stage_reports_existing_block(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        def worker(*_args):
+            result = self.finish(repo)
+            path = repo / "docs/Roadmap.md"
+            path.write_text(path.read_text(encoding="utf-8").replace("[ ]", "[!]"), encoding="utf-8")
+            return result
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=worker)
+        self.assertEqual((code, report["overall_status"], report["stopped_stage_id"]), (2, "blocked_existing", "B"))
+
+    def test_repair_evidence_and_stage_retry_budget(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        prompts = []
+        def worker(_repo, _cmd, prompt, *_args):
+            prompts.append(prompt)
+            if len(prompts) == 3:
+                return self.finish(repo)
+            return rr.ProcessResult(1, "", "429")
+        sleep = mock.Mock()
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, verify_cmd="check"), agy_executor=worker,
+            verify_executor=lambda *_: rr.ProcessResult(1, "", "original stderr"), sleep_fn=sleep, jitter_fn=lambda: 0)
+        self.assertEqual(code, 1)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [30, 90, 240])
+        self.assertEqual(len(prompts), 5)
+        self.assertIn("original stderr", prompts[-1])
+        self.assertIn("429", prompts[-1])
+
+    def test_failure_classification(self):
+        for stdout, stderr, duration, expected in [
+            ('{"usage":403,"response":"429"}', "", 0, "fatal_other"), ("", "14032 valueof", 0, "fatal_other"),
+            ("HTTP 502", "", 0, "transient"), ("", "eof", 0, "transient"), ("", "401", 0, "fatal_auth"),
+            ("", "timed out", 9, "timeout"), ("", "deadline exceeded", 0, "timeout"),
+            ("", "--print-timeout expired", 0, "timeout"), ("", "timed out", 1, "transient"),
+        ]:
+            with self.subTest(stderr=stderr, stdout=stdout):
+                proc = rr.ProcessResult(1, stdout, stderr, duration_seconds=duration)
+                self.assertEqual(rr.classify_failure(proc, timeout_sec=10), expected)
+
+    def test_preflight_and_path_policy(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        for path, options, reason in [(repo / "docs", {}, "仓库根目录"), (repo, {"timeout": 0}, "--timeout"),
+                                      (repo, {"roadmap": "../outside"}, "越出仓库")]:
+            code, report = rr.run_roadmap_pipeline(self.build_args(path, dry_run=True, **options))
+            self.assertEqual(code, 1)
+            self.assertIn(reason, report["stopped_reason"])
+        self.assertEqual(rr.resolve_doc_relative_path(repo, repo, "../outside"), "")
+        self.assertIn("项目受保护", rr.check_branch_policy("main", ["main"], [], True))
+        for prefix in [".", "./", "/"]:
+            (repo / ".roadmap-runner.json").write_text(json.dumps({"forbid_paths": [prefix]}))
+            with self.assertRaisesRegex(ValueError, "forbid_paths"):
+                rr.load_repo_config(repo)
+        for filename in [".envrc", "sub/.env_prod", ".ENV"]:
+            self.assertTrue(rr.is_sensitive_path(filename))
+        self.assertFalse(rr.is_sensitive_path(".env.template"))
+        with mock.patch.object(rr.os, "name", "nt"):
+            self.assertEqual(rr.find_policy_violations(["DePloy/a"], ["deploy", ".", "/"]), ([], ["DePloy/a"]))
+
+    def test_git_status_nul_and_timeout(self):
+        output = "R  dest -> new\x00source \x00??  nested\nfile \x00"
+        with mock.patch.object(rr, "run_git", return_value=subprocess.CompletedProcess([], 0, output, "")) as git:
+            self.assertEqual(rr.get_changed_files(ROOT_DIR), ["dest -> new", "source ", " nested\nfile "])
+            self.assertIn("-z", git.call_args.args[1])
+        exc = subprocess.TimeoutExpired(["git"], 1, output=b"out", stderr=b"err")
+        with mock.patch.object(rr.subprocess, "run", side_effect=exc) as run:
+            result = rr.run_git(ROOT_DIR, ["status"])
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (124, "out", "err"))
+            self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def test_lock_owner_and_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = rr.RepoLock(Path(directory))
+            with mock.patch.object(os, "link", side_effect=OSError(rr.errno.ENOTSUP, "unsupported")):
+                lock.acquire()
+            data = json.loads(lock.lock_path.read_bytes())
+            self.assertEqual(data["token"], lock.token)
+            data["token"] = "another-acquisition"
+            lock.lock_path.write_text(json.dumps(data))
+            lock.release()
+            self.assertTrue(lock.lock_path.exists())
+            lock.lock_path.write_text('{"pid":0}')
+            gc = lock.lock_path.with_name(".roadmap-runner.lock.gc")
+            gc.touch()
+            with self.assertRaises(RuntimeError):
+                lock.acquire()
+            os.utime(gc, (1, 1))
+            with lock:
+                self.assertEqual(json.loads(lock.lock_path.read_bytes())["pid"], os.getpid())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_pid_access_denied(self):
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(os, "kill", side_effect=PermissionError):
+            self.assertTrue(rr.is_pid_alive(42))
+        kernel = mock.Mock()
+        kernel.OpenProcess.return_value = 0
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(rr.ctypes, "WinDLL", create=True, return_value=kernel), mock.patch.object(rr.ctypes, "get_last_error", create=True, return_value=5):
+            self.assertTrue(rr.is_pid_alive(42))
+
+    def test_process_tree_timeout(self):
+        child = mock.MagicMock(pid=42)
+        child.communicate.side_effect = [subprocess.TimeoutExpired("cmd", 1), (b"partial", b"error")]
+        with mock.patch.object(subprocess, "Popen", return_value=child) as popen, mock.patch.object(
+            subprocess, "run") as killtree, mock.patch.object(os, "killpg", create=True) as killpg:
+            result = rr.run_verify_command(ROOT_DIR, "check", 1)
+            self.assertTrue(result.timed_out)
+            self.assertEqual(result.stdout, "partial")
+            self.assertIn("error", result.stderr)
+            if os.name == "nt":
+                self.assertEqual(popen.call_args.kwargs["creationflags"], subprocess.CREATE_NEW_PROCESS_GROUP)
+                self.assertIn("/T", killtree.call_args.args[0])
+            else:
+                self.assertTrue(popen.call_args.kwargs["start_new_session"])
+                killpg.assert_called_once_with(42, rr.signal.SIGKILL)
+            child.kill.assert_called_once()
+
+    def test_missing_agy_writes_report(self):
+        repo = self.create_temp_repo(self.ROADMAP)
+        report_path = repo / "report.json"
+        with redirect_stdout(io.StringIO()):
+            code = rr.main(["--repo", str(repo), "--agy-bin", str(repo / "missing-executable"),
+                            "--report-json", str(report_path)])
+        report = json.loads(report_path.read_bytes())
+        self.assertEqual(code, 1)
+        self.assertIn("无法启动进程", report["stopped_reason"])
+        self.assertIn("returncode: 127", Path(report["log_files"][0]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

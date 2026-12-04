@@ -46,9 +46,9 @@ python "<skill-root>\scripts\run_roadmap.py" `
 
 脚本退出后，读取其终端摘要或 `--report-json` 结果，仅向用户输出紧凑战报：
 
-- **总体状态**：`completed` / `checkpoint_paused` / `max_stages_reached` / `blocked` / `failed`
+- **总体状态**：`all_done` / `checkpoint_paused` / `max_stages_reached` / `blocked_existing` / `blocked` / `failed`（干跑为 `dry_run`）
 - **已提交阶段清单**：阶段 ID、commit 短哈希、commit message、交接文档相对路径
-- **验证摘要**：每阶段独立复验命令与通过状态
+- **验证摘要**：每阶段独立复验命令与状态（执行通过为 `passed`，未执行为 `skipped`）
 - **停机 / 阻塞说明**（如有）：明确列出停机原因、日志路径、保留在工作区的 `git diff` 提示，以及需要人工决策的具体选项
 
 ## 内置资源
