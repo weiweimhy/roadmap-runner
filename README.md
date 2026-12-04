@@ -2,8 +2,8 @@
 
 基于「**磁盘存状态 + 每阶段独立干净 `agy` 进程 + 外部 Python 确定性门禁与本地提交**」的长周期 AI 编程任务自动推进器。
 
-- **当前进度**：`M2-S1` 已完成，支持目标仓库的项目级配置；下一阶段为 `M2-S2`（全局规则同步指引与 `agent-skills` 分发），详见 [docs/Roadmap.md](docs/Roadmap.md)。
-- **双形态兼容**：本仓库既是独立维护的工程项目，又完全遵循 Agent Skill 目录规范（`SKILL.md` + `schemas/` + `templates/` + `scripts/run_roadmap.py`），可直接复制到 `~/.agents/skills/roadmap-runner/` 或纳入 `agent-skills` 统一分发。
+- **当前进度**：M1 + M2 全部完成：核心编排、项目级配置与分发工具均已就绪，详见 [docs/Roadmap.md](docs/Roadmap.md)。
+- **双形态兼容**：本仓库独立维护工程、测试与规划文档；分发时只导出 5 个运行时文件，按相同目录布局在 `agent-skills` 中独立运行。
 
 ## 核心特性
 
@@ -31,12 +31,15 @@
 | [docs/Roadmap.md](docs/Roadmap.md) | 本仓库唯一进度真相源（四态进度、当前焦点与下一步指针） |
 | [docs/architecture.md](docs/architecture.md) | 架构契约、本机 `agy` CLI 实测协议与五道门禁数据流 |
 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) / [交接](docs/handoff/M2-S1-repo-config.md) | 项目配置契约与验证记录 |
+| [M2-S2 施工图](docs/specs/M2-S2-distribution-and-rules.md) / [交接](docs/handoff/M2-S2-distribution-and-rules.md) | 分发契约、验收记录与部署边界 |
 | [docs/handoff/M1-S1-S3-mvp-bootstrap.md](docs/handoff/M1-S1-S3-mvp-bootstrap.md) | M1 核心闭环收口交接文档（含实测结果与接续入口） |
 | [schemas/stage_result.schema.json](schemas/stage_result.schema.json) | 强制 Worker 返回的结构化 JSON Schema |
 | [templates/stage_prompt.md](templates/stage_prompt.md) | 外部脚本固定拼装的 Worker Prompt 模板 |
 | [templates/handoff_template.md](templates/handoff_template.md) | 阶段交接文档标准模板 |
 | [scripts/run_roadmap.py](scripts/run_roadmap.py) | 零第三方依赖 Python 编排引擎 |
 | [tests/test_run_roadmap.py](tests/test_run_roadmap.py) | 标准库 `unittest` 单元测试与临时 Git 仓故障演练套件 |
+| [scripts/sync_to_agent_skills.py](scripts/sync_to_agent_skills.py) | 白名单导出、索引登记与只读漂移检查 |
+| [tests/test_sync_to_agent_skills.py](tests/test_sync_to_agent_skills.py) | 临时目录分发测试与导出后的独立运行验证 |
 
 ## 快速开始
 
@@ -109,11 +112,39 @@ python -m unittest discover -s tests -v
 - **禁改路径**：`forbid_paths` 与可重复的 `--forbid-path` 取并集；内置敏感文件规则始终生效。
 - **分支**：`protected_branches` 按完整分支名匹配；`--allow-main` 仅可豁免内置的 `main` / `master` 保护。非空 `allow_branches` 按区分大小写的通配符匹配，必须命中至少一项，`--allow-main` 也不能绕过。上例中即使传入该开关，`main` 仍不在白名单内。
 
-## 目标仓库文档建议
+## 全局规则配置指引
 
-目标仓库可按项目体量采用三层（或单层薄 Roadmap）规划文档，详见 [docs/architecture.md](docs/architecture.md)：
+建议将以下两条写入 `~/.agents/global-rules` 的共享规则源文件 `common.md`，不要手改宿主生成的规则文件：
 
-- `docs/Roadmap.md`：使用 `- [ ]` / `- [x]` / `- [!]` / `- [-]` 四态复选框与 `**M1-S1**` 唯一阶段 ID；
-- `docs/architecture.md`（可选）：全局不变量与接口契约；
-- `docs/specs/<stage-id>-*.md`（可选）：单阶段施工图；
-- `docs/handoff/<stage-id>-*.md`：每阶段收尾自动产出的精炼交接日志。
+1. **Worker 守卫**：当 `ROADMAP_RUNNER_ACTIVE=1` 时，只执行当前阶段；不得再次调用 `roadmap-runner` 或其他外层编排，不得自行 `git commit` / `git push`、跨 Agent 委派或输出主会话收尾提醒。触发两轮止损或遇到需确认的红线时，直接返回 `blocked` 并填写 `blocker_reason`，由外层编排处理。
+2. **长期 Roadmap 三层骨架**：索引层用 `docs/Roadmap.md` 记录唯一阶段 ID（如 `**M1-S1**`）、四态复选框与下一步；契约层用 `docs/architecture.md` 记录全局不变量；阶段层用 `docs/specs/` 放施工图、`docs/handoff/` 放交接与实测结果。阶段完成时勾选索引并链接交接。不需要拆分的小项目可保留薄 Roadmap，格式见 [架构契约](docs/architecture.md)。
+
+从规则源目录运行 `pwsh -NoProfile -File ./Sync-GlobalRules.ps1` 同步，再用 `pwsh -NoProfile -File ./Sync-GlobalRules.ps1 -Check` 检查生成文件是否一致。分发脚本不会修改全局规则。
+
+## 接入 `agent-skills` 分发与多机部署
+
+1. 在本工程根目录指定 **agent-skills 源仓库**，不要指向部署克隆 `~/.agents/skills`。依次预览、同步、核对；每步成功后再继续。
+
+   ```powershell
+   $env:AGENT_SKILLS_REPO = '<agent-skills-repo>'
+   python scripts/sync_to_agent_skills.py --dry-run
+   python scripts/sync_to_agent_skills.py
+   python scripts/sync_to_agent_skills.py --check
+   ```
+
+   也可用 `--target-repo` 显式指定源仓。目标 Skill 子目录会被整理为白名单镜像，多余文件及空目录将删除；其他技能不变。目标已有 `SKILLS.md` 时自动登记，`--skip-inventory` 可跳过。只读的 `--check` 返回 `0` 表示无漂移，`1` 表示有差异或错误。
+
+2. 在 **agent-skills 源仓**运行仓库校验。审阅 `git status` 与变更后，仅在批准发布时提交并推送本次分发内容：
+
+   ```powershell
+   Set-Location -LiteralPath $env:AGENT_SKILLS_REPO
+   pwsh -NoProfile -File ./scripts/validate-skills.ps1
+   git status --short
+   git add -- roadmap-runner
+   if (Test-Path SKILLS.md) { git add -- SKILLS.md }
+   git diff --cached
+   git commit -m "feat(skills): 分发 roadmap-runner"
+   git push
+   ```
+
+3. 在有独立源仓和部署克隆的机器上，从已推送且干净的源仓运行 `pwsh -NoProfile -File ./scripts/sync-deployment.ps1`，快进更新 `~/.agents/skills`。其他仅有部署克隆的机器可在克隆目录运行 `pwsh -NoProfile -File ./scripts/sync-machine.ps1`。不要将步骤 1 改为向部署克隆导出；Python 分发脚本不执行提交、推送或部署。

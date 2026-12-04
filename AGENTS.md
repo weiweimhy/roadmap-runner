@@ -5,8 +5,8 @@
 ## 一、定位、技术栈与现状边界
 
 - **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；本机实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（`D:\Applications\Custom\Antigravity CLI\agy.exe`）。
-- **现状基线**：M1 核心编排引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2-S1 已支持目标仓库 `.roadmap-runner.json` 配置，测试共 20 项。
-- **后续规划（待实现）**：M2-S2 的全局规则同步指引与 `agent-skills` 分发脚本尚未实现；进度唯一真相源见 [docs/Roadmap.md](docs/Roadmap.md)。
+- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发。标准库测试共 31 项（20 项引擎与配置、11 项分发）。
+- **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。
 
 ## 二、命令与快速验证闭环
 
@@ -14,16 +14,18 @@
 
 | 用途 | 命令 | 说明 |
 | :--- | :--- | :--- |
-| 全量单测与故障演练 | `python -m unittest discover -s tests -v` | 首选验收命令，覆盖配置校验与临时 Git 仓故障演练 |
+| 全量单测与故障演练 | `python -m unittest discover -s tests -v` | 覆盖配置、临时 Git 仓故障演练、分发与独立运行 |
 | 单类 / 单用例快检 | `python -m unittest tests.test_run_roadmap.TestParsersAndPolicies -v` | 仅跑解析与安全策略快检（<0.5s） |
-| 干跑解析与 Prompt 预览 | `python scripts/run_roadmap.py --repo . --dry-run` | 不调用 `agy`，验证 Roadmap / 架构 / Spec / 交接四层指针拼装 |
-| 语法快速校验 | `python -m py_compile scripts/run_roadmap.py tests/test_run_roadmap.py` | 零副作用静态语法检查 |
+| 干跑解析 | `python scripts/run_roadmap.py --repo . --dry-run` | 不调用 `agy`；本仓全部勾选时返回 `all_done` |
+| 分发 CLI / 只读核对 | `python scripts/sync_to_agent_skills.py --help` | 设置 `AGENT_SKILLS_REPO` 后可用 `--dry-run` 预览、`--check` 查漂移 |
+| 语法快速校验 | `python -m py_compile scripts/run_roadmap.py scripts/sync_to_agent_skills.py tests/test_run_roadmap.py tests/test_sync_to_agent_skills.py` | 编译两个入口与测试模块 |
 
 ## 三、加速导航（Where to Look First）
 
 - **核心编排入口**：[scripts/run_roadmap.py](scripts/run_roadmap.py) —— 单文件零依赖引擎，内含 `parse_roadmap`、`render_stage_prompt`、`build_agy_command`、`extract_stage_result`、`find_policy_violations`、`RepoLock` 与 `run_roadmap_pipeline` 五道门禁主循环。
 - **测试标杆样例**：[tests/test_run_roadmap.py](tests/test_run_roadmap.py) —— 新增功能或故障演练直接复用 `TempGitRepoMixin`、`_make_valid_payload`、`_wrap_agy_envelope`，并通过依赖注入（`agy_executor` / `verify_executor` / `sleep_fn` / `jitter_fn`）实现零外网、零等待的确定性验证。
 - **协议与模板真源**：[schemas/stage_result.schema.json](schemas/stage_result.schema.json)（修改字段时必须同步更新 `validate_stage_payload` 与 `tests/test_run_roadmap.py`）、[templates/stage_prompt.md](templates/stage_prompt.md)、[templates/handoff_template.md](templates/handoff_template.md)。
+- **分发入口与测试**：[scripts/sync_to_agent_skills.py](scripts/sync_to_agent_skills.py) 按固定白名单同步至源仓并幂等登记索引；[tests/test_sync_to_agent_skills.py](tests/test_sync_to_agent_skills.py) 在临时目录覆盖漂移、部署保护与导出后的 CLI 干跑。
 - **运行时隔离产物（严禁入库）**：防并发锁仅写 `<git-dir>/roadmap-runner.lock`；每轮 `agy` 原始日志仅落 `%TEMP%/roadmap-runner-logs/<repo>/`，绝不写入目标仓库工作区。
 
 ## 四、隐形地雷与系统不变量（Gotchas & Invariants）
@@ -47,6 +49,7 @@
 | :--- | :--- |
 | 了解当前进度、下一步目标与验收命令 | [docs/Roadmap.md](docs/Roadmap.md) |
 | 了解架构契约、`agy` 实测封包与五道门禁细节 | [docs/architecture.md](docs/architecture.md) |
-| 维护项目级配置 / 接续 M2-S2 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) 与 [M2-S1 交接](docs/handoff/M2-S1-repo-config.md) |
+| 维护项目级配置 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) 与 [M2-S1 交接](docs/handoff/M2-S1-repo-config.md) |
+| 维护分发脚本、全局规则或多机部署指引 | [M2-S2 施工图](docs/specs/M2-S2-distribution-and-rules.md)、[M2-S2 交接](docs/handoff/M2-S2-distribution-and-rules.md) 与 [README.md](README.md) |
 | 调整主会话触发流程或战报格式 | [SKILL.md](SKILL.md) |
 | 查阅 CLI 参数速查与快速开始 | [README.md](README.md) |
