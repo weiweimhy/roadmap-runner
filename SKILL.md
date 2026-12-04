@@ -51,6 +51,16 @@ python "<skill-root>\scripts\run_roadmap.py" `
 - **验证摘要**：每阶段独立复验命令与状态（执行通过为 `passed`，未执行为 `skipped`）
 - **停机 / 阻塞说明**（如有）：明确列出停机原因、日志路径、保留在工作区的 `git diff` 提示，以及需要人工决策的具体选项
 
+## Roadmap 格式与串联契约
+
+编写、评审或改造目标仓库的 `Roadmap.md` 以适配本 Skill 时，必须满足以下解析与调度规则（与 `scripts/run_roadmap.py` 一致）：
+
+- **头部元数据**：建议写明 `全局契约：[architecture.md](architecture.md)` 与 `默认验证命令：\`...\``（也支持英文 `Architecture Doc:` / `Default Verify Command:`）。
+- **可执行阶段行格式**：严格使用 `- [ ] **<StageID>** [PLAN] [CHECKPOINT] 任务描述 | Spec: [文件名](相对路径) | 验收: \`命令\``（`<StageID>` 仅含 `A-Za-z0-9_.-`；`Spec:` 与 `验收:`/`Verify:` 写在阶段行内才会被解析）。
+- **纯人工项隔离**：依赖人工 GUI 操作、外部实机安装或人工审批的核验项，**严禁**以 `- [ ] **ID**` 混入自动队列（否则无状态 Worker 会卡死），应独立成表或放在里程碑 `[CHECKPOINT]` 之后。
+- **前置 `[PLAN]` 与 `[CHECKPOINT]`**：大阶段涉及未授权新依赖、持久化 Schema 迁移或互斥架构选型时，前置 `[PLAN] [CHECKPOINT]` 阶段先冻结契约并停机由人工拍板，避免编码 Worker 触发越权红线阻塞。
+- **粒度与交接同步**：单阶段拆分为 10–15 分钟（`< 1200s`）内可自证闭环的垂直切片，模块级细节下沉至 `docs/specs/`；跨大阶段衔接前确保 `docs/handoff/` 最新交接文档与真实代码同步，防改目录（如自动生成产物）建议配入 `.roadmap-runner.json` 的 `forbid_paths`。
+
 ## 内置资源
 
 - Schema：`schemas/stage_result.schema.json`
