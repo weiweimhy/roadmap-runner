@@ -5,7 +5,7 @@
 ## 一、定位、技术栈与现状边界
 
 - **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（通过 `PATH` 或 `--agy-bin` 调用）。
-- **现状基线**：M1 + M2 全部完成。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 58 项（40 项引擎与配置、18 项分发）。
+- **现状基线**：M1 + M2 全部完成，并已内聚 Roadmap 静态体检（`--lint`）与双模式 Skill 流程。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 69 项（51 项引擎、配置与体检，18 项分发）。
 - **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。
 
 ## 二、命令与快速验证闭环
@@ -16,6 +16,7 @@
 | :--- | :--- | :--- |
 | 全量单测与故障演练 | `python -m unittest discover -s tests -v` | 覆盖配置、临时 Git 仓故障演练、分发与独立运行 |
 | 单类 / 单用例快检 | `python -m unittest tests.test_run_roadmap.TestParsersAndPolicies -v` | 仅跑解析与安全策略快检（<0.5s） |
+| Roadmap 静态体检 | `python scripts/run_roadmap.py --repo . --lint` | 只读检查 Roadmap 解析契约、断链与重复 ID（不要求干净工作区） |
 | 干跑解析 | `python scripts/run_roadmap.py --repo . --dry-run` | 不调用 `agy`；本仓全部勾选时返回 `all_done` |
 | 分发 CLI / 只读核对 | `python scripts/sync_to_agent_skills.py --help` | 设置 `AGENT_SKILLS_REPO` 后可用 `--dry-run` 预览、`--check` 查漂移 |
 | 语法快速校验 | `python -m py_compile scripts/run_roadmap.py scripts/sync_to_agent_skills.py tests/test_run_roadmap.py tests/test_sync_to_agent_skills.py` | 编译两个入口与测试模块 |

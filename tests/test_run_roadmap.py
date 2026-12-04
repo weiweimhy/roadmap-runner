@@ -283,14 +283,36 @@ class TestRepoConfig(TempGitRepoMixin, unittest.TestCase):
 
     def test_explicit_cli_overrides_and_forbidden_union(self) -> None:
         args = rr.build_arg_parser().parse_args([
-            "--roadmap", "cli.md", "--max-stages", "3", "--timeout", "1200", "--mode", "plan",
+            "--roadmap", "cli.md", "--max-stages", "50", "--timeout", "1200",
+            "--max-duration", "2h30m", "--max-tokens", "500000", "--mode", "plan",
             "--model", "cli-model", "--effort", "low", "--forbid-path", "deploy/",
             "--forbid-path", "tools/",
         ])
-        merged = rr.merge_runtime_config(args, {**self.CONFIG, "roadmap": "repo.md"})
-        self.assertEqual((merged.roadmap, merged.max_stages, merged.timeout), ("cli.md", 3, 1200))
+        merged = rr.merge_runtime_config(
+            args,
+            {**self.CONFIG, "roadmap": "repo.md", "max_duration": 600, "max_tokens": 1000},
+        )
+        self.assertEqual((merged.roadmap, merged.max_stages, merged.timeout), ("cli.md", 50, 1200))
+        self.assertEqual((merged.max_duration, merged.max_tokens), (9000, 500000))
         self.assertEqual((merged.mode, merged.model, merged.effort), ("plan", "cli-model", "low"))
         self.assertEqual(merged.forbid_path, ["deploy/", "migrations/", "tools/"])
+
+        disable_args = rr.build_arg_parser().parse_args(["--max-duration", "none", "--max-tokens", "0"])
+        disabled = rr.merge_runtime_config(disable_args, {"max_duration": 3600, "max_tokens": 5000})
+        self.assertIsNone(disabled.max_duration)
+        self.assertIsNone(disabled.max_tokens)
+
+    def test_parse_duration_seconds(self) -> None:
+        self.assertEqual(rr.parse_duration_seconds(3600), 3600)
+        self.assertEqual(rr.parse_duration_seconds("14400"), 14400)
+        self.assertEqual(rr.parse_duration_seconds("4h"), 14400)
+        self.assertEqual(rr.parse_duration_seconds("90m"), 5400)
+        self.assertEqual(rr.parse_duration_seconds("2h30m15s"), 9015)
+        self.assertIsNone(rr.parse_duration_seconds("none", allow_disable=True))
+        self.assertIsNone(rr.parse_duration_seconds(0, allow_disable=True))
+        for bad in (0, -10, True, "", "abc", "1h2h", "0h"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rr.parse_duration_seconds(bad)
 
     def test_verify_cmd_precedence(self) -> None:
         meta = rr.RoadmapMeta(default_verify_cmd="header")
@@ -325,6 +347,76 @@ class TestRepoConfig(TempGitRepoMixin, unittest.TestCase):
                 self.assertIn("tasks.md", output.getvalue())
                 self.assertIn("repo-check", output.getvalue())
 
+    def test_max_duration_stops_gracefully_between_stages(self) -> None:
+        repo = self.create_temp_repo(self.ROADMAP, config={"max_stages": 10, "max_duration": "1h"})
+        now = [100.0]
+
+        def clock() -> float:
+            return now[0]
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            now[0] += 3650.0
+            return self.finish_stage(repo_path)
+
+        code, report = rr.run_roadmap_pipeline(
+            self.build_args(repo), agy_executor=worker, clock_fn=clock
+        )
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual(report["overall_status"], "max_duration_reached")
+        self.assertEqual(report["stopped_stage_id"], "M1-S2")
+        self.assertEqual(len(report["stages_committed"]), 1)
+        self.assertGreaterEqual(report["elapsed_seconds"], 3650.0)
+
+    def test_max_tokens_stops_gracefully_and_prefers_all_done(self) -> None:
+        repo = self.create_temp_repo(self.ROADMAP, config={"max_stages": 10, "max_tokens": 1000})
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=self.finish_stage)
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual(report["overall_status"], "max_tokens_reached")
+        self.assertEqual(report["stopped_stage_id"], "M1-S2")
+        self.assertEqual(len(report["stages_committed"]), 1)
+
+        # 仅剩 1 阶段且跑完后恰好全部完成时，应报 all_done 而非 max_tokens_reached
+        single_repo = self.create_temp_repo(
+            "- [ ] **M1-S1** 唯一阶段\n", config={"max_stages": 5, "max_tokens": 500}
+        )
+
+        def finish_single(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            (repo_path / "docs" / "Roadmap.md").write_text("- [x] **M1-S1** 唯一阶段\n", encoding="utf-8")
+            handoff = "docs/handoff/M1-S1.md"
+            (repo_path / handoff).parent.mkdir(exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text("M1-S1"), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload("M1-S1", handoff), 1200), "")
+
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(single_repo), agy_executor=finish_single)
+        self.assertEqual(code2, 0, report2["stopped_reason"])
+        self.assertEqual(report2["overall_status"], "all_done")
+
+    def test_cli_budget_disable_overrides_repo_config(self) -> None:
+        repo = self.create_temp_repo(
+            self.ROADMAP, config={"max_stages": 1, "max_duration": 10, "max_tokens": 100}
+        )
+        now = [0.0]
+
+        def clock() -> float:
+            return now[0]
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            now[0] += 500.0
+            roadmap = repo_path / "docs" / "Roadmap.md"
+            text = roadmap.read_text(encoding="utf-8")
+            stage_id = "M1-S1" if "- [ ] **M1-S1**" in text else "M1-S2"
+            roadmap.write_text(text.replace(f"- [ ] **{stage_id}**", f"- [x] **{stage_id}**", 1), encoding="utf-8")
+            handoff = f"docs/handoff/{stage_id}.md"
+            (repo_path / handoff).parent.mkdir(exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text(stage_id), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(stage_id, handoff), 2000), "")
+
+        args = self.build_args(repo, max_stages=10, max_duration="none", max_tokens=0)
+        code, report = rr.run_roadmap_pipeline(args, agy_executor=worker, clock_fn=clock)
+        self.assertEqual(code, 0, report["stopped_reason"])
+        self.assertEqual(report["overall_status"], "all_done")
+        self.assertEqual(len(report["stages_committed"]), 2)
+
     def test_invalid_config_fails_preflight_even_in_dry_run(self) -> None:
         repo = self.create_temp_repo(self.ROADMAP)
         path = repo / ".roadmap-runner.json"
@@ -336,8 +428,12 @@ class TestRepoConfig(TempGitRepoMixin, unittest.TestCase):
         args.config = None
         for raw, reason in [
             ("{", "JSON"), ("[]", "顶层"), ('{"typo": true}', "未知字段"),
-            ('{"max_stages": true}', "max_stages"), ('{"max_stages": 9}', "max_stages"),
+            ('{"max_stages": true}', "max_stages"), ('{"max_stages": 51}', "max_stages"),
             ('{"timeout": false}', "timeout"), ('{"timeout": 0}', "timeout"),
+            ('{"max_duration": 0}', "max_duration"), ('{"max_duration": false}', "max_duration"),
+            ('{"max_duration": "bad"}', "max_duration"), ('{"max_duration": "1h2h"}', "max_duration"),
+            ('{"max_tokens": 0}', "max_tokens"), ('{"max_tokens": true}', "max_tokens"),
+            ('{"max_tokens": -5}', "max_tokens"),
             ('{"forbid_paths": "deploy/"}', "forbid_paths"), ('{"allow_branches": [""]}', "allow_branches"),
             ('{"protected_branches": [1]}', "protected_branches"), ('{"mode": []}', "mode"),
             ('{"effort": "fast"}', "effort"), ('{"default_verify_cmd": null}', "default_verify_cmd"),
@@ -1008,6 +1104,292 @@ class TestBatchOne(TempGitRepoMixin, unittest.TestCase):
         code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo, max_stages=1), agy_executor=self.fail)
         self.assertEqual(code2, 1)
         self.assertIn("detached HEAD", report2["stopped_reason"])
+
+
+class TestRoadmapLint(TempGitRepoMixin, unittest.TestCase):
+    def test_lint_passes_valid_roadmap_and_ignores_fenced_code_blocks(self) -> None:
+        roadmap = (
+            "# 项目演进 Roadmap\n\n"
+            "- 全局契约：[architecture.md](architecture.md)\n"
+            "- 默认验证命令：`python -m unittest discover -s tests -v`\n\n"
+            "```markdown\n"
+            "- [ ] M0-BAD 代码块内的示例不应误报\n"
+            "```\n\n"
+            "- [x] **M1-S1** 已完成初始化 | 交接：[M1-S1](handoff/M1-S1.md)\n"
+            "- [ ] **M1-S2** 核心实现 | Spec：[M1-S1](specs/M1-S1-init.md) | 验收：`python -c \"assert 1\"`\n"
+            "- [ ] **M1-S3** [CHECKPOINT] 完成集成测试并等待人工验收\n"
+            "- [ ] **M2-P0** [PLAN] 细化 M2 施工图\n"
+        )
+        repo = self.create_temp_repo(roadmap, branch="main")
+        # 即便在 main 分支且工作区有未提交修改，--lint 也必须允许只读运行
+        (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rr.main(["--repo", str(repo), "--lint"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn("0 个错误，0 个警告（通过）", buf.getvalue())
+
+    def test_lint_reports_hard_errors_with_accurate_line_numbers(self) -> None:
+        roadmap = (
+            "# Roadmap\n"
+            "- 全局契约：[missing.md](missing.md)\n"
+            "- 默认验证命令：pytest -q\n"
+            "- [x] **M1-S1** 已完成\n"
+            "- [ ] M1-S2 漏加粗\n"
+            "- [ ] **M1-S3:** 冒号在星号内\n"
+            "- [ ] **阶段四** 中文 ID\n"
+            "- [ ] **M1-S1** 与已完成重复的 ID | [checkpoint] | Spec: docs/specs/a.md | 验收: pytest\n"
+            "- [ ] **M1-S5** 断链 Spec | Spec：[nope](specs/nope.md) | 验收：`pytest`\n"
+            "- [ ] **M1-S6** 越界 Spec | Spec：[out](../../outside.md) | 验收：`pytest`\n"
+            "- [!] **M1-S7** 阻塞任务\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["overall_status"], "lint_failed")
+        issues = report["lint"]["issues"]
+        by_code = {(item["code"], item["line"]): item["severity"] for item in issues}
+
+        self.assertEqual(by_code[("missing_arch_file", 2)], "error")
+        self.assertEqual(by_code[("invalid_default_verify_syntax", 3)], "error")
+        self.assertEqual(by_code[("malformed_stage_line", 5)], "error")
+        self.assertEqual(by_code[("malformed_stage_line", 6)], "error")
+        self.assertEqual(by_code[("malformed_stage_line", 7)], "error")
+        self.assertEqual(by_code[("duplicate_stage_id", 8)], "error")
+        self.assertEqual(by_code[("invalid_flag_case", 8)], "error")
+        self.assertEqual(by_code[("invalid_spec_syntax", 8)], "error")
+        self.assertEqual(by_code[("invalid_verify_syntax", 8)], "error")
+        self.assertEqual(by_code[("missing_spec_file", 9)], "error")
+        self.assertEqual(by_code[("spec_outside_repo", 10)], "error")
+        self.assertEqual(by_code[("blocked_stage", 11)], "error")
+        self.assertEqual(report["lint"]["summary"]["malformed"], 3)
+        self.assertEqual(report["lint"]["summary"]["blocked"], 1)
+
+    def test_lint_reports_warnings_and_respects_config_verify_cmd(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- [ ] **M1-S1** 实现表单并在真机截图核对 | 验证：`pytest`\n"
+            "  - Spec: [M1-S1](specs/M1-S1-init.md)\n"
+            "  - 验收：`pytest`\n"
+            "- [~] **M1-S2** 未知标记\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        (repo / "docs" / "architecture.md").unlink()
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["overall_status"], "lint_passed")
+        codes = {item["code"] for item in report["lint"]["issues"]}
+        self.assertIn("unsupported_verify_label", codes)
+        self.assertIn("missing_verify_cmd", codes)
+        self.assertIn("possible_manual_stage", codes)
+        self.assertIn("multiline_stage_metadata", codes)
+        self.assertIn("unknown_checkbox_mark", codes)
+        self.assertIn("missing_architecture_doc", codes)
+
+        # 配置项目默认验证命令后，missing_verify_cmd 告警自动消失
+        (repo / ".roadmap-runner.json").write_text(
+            json.dumps({"default_verify_cmd": "pytest -q"}),
+            encoding="utf-8",
+        )
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code2, 0)
+        codes2 = {item["code"] for item in report2["lint"]["issues"]}
+        self.assertNotIn("missing_verify_cmd", codes2)
+
+    def test_lint_warns_when_no_stages_found(self) -> None:
+        roadmap = "# Roadmap\n\n## M1 初始化\n\n1. 先写代码\n2. 再写测试\n"
+        repo = self.create_temp_repo(roadmap)
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 0)
+        codes = {item["code"] for item in report["lint"]["issues"]}
+        self.assertIn("no_stages_found", codes)
+
+    def test_dry_run_surfaces_lint_errors_even_when_falling_back_to_all_done(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest`\n\n"
+            "- [ ] M1-S1 漏加粗导致被静默忽略\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rr.main(["--repo", str(repo), "--dry-run"])
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("status=all_done", out)
+        self.assertIn("[LINT-ERROR]", out)
+        self.assertIn("malformed_stage_line", out)
+
+    def test_dry_run_prints_lint_warnings_alongside_prompt_preview(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- [ ] **M1-S1** 缺少验证命令且子项写了验收\n"
+            "  - 验收：`pytest`\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rr.main(["--repo", str(repo), "--dry-run"])
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("[DRY-RUN] 下一阶段: M1-S1", out)
+        self.assertIn("[LINT-WARN]", out)
+        self.assertIn("multiline_stage_metadata", out)
+
+    def test_fenced_code_blocks_ignored_consistently_across_parser_gate_and_lint(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "```markdown\n"
+            "- 默认验证命令：`fake-cmd`\n"
+            "- [!] **BLOCKED-EX** 代码块里的阻塞示例不应生效\n"
+            "- [ ] **EXAMPLE** 代码块里的待办示例不应被调度\n"
+            "- [x] **M1-S1** 代码块里的已完成示例不应骗过门禁\n"
+            "```\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **M1-S1** 真实待办阶段\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        roadmap_path = repo / "docs" / "Roadmap.md"
+
+        meta = rr.parse_roadmap(repo, roadmap_path)
+        self.assertEqual(meta.default_verify_cmd, "pytest -q")
+        self.assertEqual(meta.next_stage.state, "pending")
+        self.assertEqual(meta.next_stage.stage_id, "M1-S1")
+        self.assertFalse(rr.is_stage_checked_done(roadmap_path, "M1-S1"))
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["lint"]["error_count"], 0)
+        self.assertEqual(report["lint"]["summary"]["pending"], 1)
+        self.assertEqual(report["lint"]["summary"]["blocked"], 0)
+
+    def test_lint_and_parser_reject_missing_space_trailing_whitespace_and_alt_bullets(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`   `\n"
+            "- [x] **S0** 已完成\n"
+            "- [ ] **S1**: 冒号紧贴无空格\n"
+            "- [ ] **S2**   \n"
+            "* [ ] **S3** 使用星号列表符\n"
+            "+ [!] **S4** 使用加号列表符\n"
+            "- [ ] **S5** 空白反引号 | 验收：`   `\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        roadmap_path = repo / "docs" / "Roadmap.md"
+
+        meta = rr.parse_roadmap(repo, roadmap_path)
+        self.assertEqual(meta.next_stage.stage_id, "S5")
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 1)
+        by_code_line = {
+            (item["code"], item["line"]): item["message"]
+            for item in report["lint"]["issues"]
+            if item["severity"] == "error"
+        }
+        self.assertIn(("invalid_default_verify_syntax", 3), by_code_line)
+        self.assertIn(("malformed_stage_line", 5), by_code_line)
+        self.assertIn("空格", by_code_line[("malformed_stage_line", 5)])
+        self.assertIn(("malformed_stage_line", 6), by_code_line)
+        self.assertIn("缺少任务描述", by_code_line[("malformed_stage_line", 6)])
+        self.assertIn(("malformed_stage_line", 7), by_code_line)
+        self.assertIn(("malformed_stage_line", 8), by_code_line)
+        self.assertIn(("invalid_verify_syntax", 9), by_code_line)
+
+    def test_prior_pending_plan_downgrades_future_missing_spec_to_warning(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **M2-P0** [PLAN] 细化 M2 施工图\n"
+            "- [ ] **M2-S1** 实现功能 | Spec：[M2-S1](specs/future-M2-S1.md)\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["lint"]["error_count"], 0)
+        warnings = [i for i in report["lint"]["issues"] if i["code"] == "missing_spec_file"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["severity"], "warning")
+
+    def test_flag_detection_ignores_markdown_links_and_inline_code(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **M1-S1** 实现功能 | Spec：[plan](specs/M1-S1-init.md) | 验收：`pytest -k \"[plan] or [checkpoint]\"`\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        roadmap_path = repo / "docs" / "Roadmap.md"
+
+        meta = rr.parse_roadmap(repo, roadmap_path)
+        self.assertFalse(meta.next_stage.is_plan)
+        self.assertFalse(meta.next_stage.is_checkpoint)
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["lint"]["error_count"], 0)
+        self.assertEqual(report["lint"]["warning_count"], 0)
+
+    def test_blocked_colon_checkpoint_punctuation_list_fence_and_edge_cases(self) -> None:
+        # 1. 阻塞行冒号紧贴 **HOLD**：仍必须触发 blocked_existing（不跳过）
+        blocked_roadmap = (
+            "# Roadmap\n\n"
+            "- [!] **HOLD**：等待批准\n"
+            "- [ ] **M1-S1** 正常待办 | 验收：`pytest`\n"
+        )
+        repo_b = self.create_temp_repo(blocked_roadmap)
+        meta_b = rr.parse_roadmap(repo_b, repo_b / "docs" / "Roadmap.md")
+        self.assertEqual(meta_b.next_stage.state, "blocked_existing")
+        self.assertEqual(meta_b.next_stage.stage_id, "HOLD")
+
+        # 2. [CHECKPOINT] 紧邻标点保留停机语义；双反引号内 [CHECKPOINT] 与命令内 Spec: 不误判
+        cp_roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **A** [CHECKPOINT]：等待评审\n"
+            "- [ ] **B** 文档提到 `` ` [CHECKPOINT] ` `` | 验收：`git grep 'Spec:'`\n"
+        )
+        repo_cp = self.create_temp_repo(cp_roadmap)
+        meta_cp = rr.parse_roadmap(repo_cp, repo_cp / "docs" / "Roadmap.md")
+        self.assertTrue(meta_cp.next_stage.is_checkpoint)
+        self.assertFalse(rr.has_stage_flag("- [ ] **B** 文档提到 `` ` [CHECKPOINT] ` ``", "CHECKPOINT"))
+        code_cp, report_cp = rr.run_roadmap_pipeline(self.build_args(repo_cp, lint=True))
+        self.assertEqual(code_cp, 0, report_cp)
+        self.assertEqual(report_cp["lint"]["error_count"], 0)
+
+        # 3. 列表项行首直接开围栏 `- ```markdown` 不吞后续真实阶段
+        list_fence_roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- ```markdown\n"
+            "  - [ ] **EXAMPLE** 示例\n"
+            "  ```\n"
+            "- [ ] **REAL** 真实阶段\n"
+        )
+        repo_lf = self.create_temp_repo(list_fence_roadmap)
+        meta_lf = rr.parse_roadmap(repo_lf, repo_lf / "docs" / "Roadmap.md")
+        self.assertEqual(meta_lf.next_stage.stage_id, "REAL")
+        code_lf, report_lf = rr.run_roadmap_pipeline(self.build_args(repo_lf, lint=True))
+        self.assertEqual(code_lf, 0, report_lf)
+        self.assertEqual(report_lf["lint"]["summary"]["pending"], 1)
+
+        # 4. 空复选框 `- [] **B**` 报 malformed_stage_line；普通 `- [x] note` 不抑制 no_stages_found
+        edge_roadmap = (
+            "# Roadmap\n\n"
+            "- [x] 普通备忘项而非阶段\n"
+            "- [] **B** 漏写空格的复选框\n"
+        )
+        repo_e = self.create_temp_repo(edge_roadmap)
+        code_e, report_e = rr.run_roadmap_pipeline(self.build_args(repo_e, lint=True))
+        self.assertEqual(code_e, 1)
+        self.assertEqual(report_e["lint"]["summary"]["done"], 0)
+        self.assertEqual(report_e["lint"]["summary"]["malformed"], 1)
+
+        only_note_roadmap = "# Roadmap\n\n- [x] 普通备忘项\n"
+        repo_n = self.create_temp_repo(only_note_roadmap)
+        code_n, report_n = rr.run_roadmap_pipeline(self.build_args(repo_n, lint=True))
+        self.assertEqual(code_n, 0)
+        self.assertIn("no_stages_found", {i["code"] for i in report_n["lint"]["issues"]})
 
 
 if __name__ == "__main__":

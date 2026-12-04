@@ -29,17 +29,22 @@ DEFAULT_SCHEMA_PATH = SKILL_ROOT / "schemas" / "stage_result.schema.json"
 DEFAULT_PROMPT_TEMPLATE_PATH = SKILL_ROOT / "templates" / "stage_prompt.md"
 DEFAULT_HANDOFF_TEMPLATE_PATH = SKILL_ROOT / "templates" / "handoff_template.md"
 
-MAX_STAGES_HARD_LIMIT = 8
+MAX_STAGES_HARD_LIMIT = 50
 MIN_HANDOFF_BYTES = 100
 TRANSIENT_BACKOFF_SECONDS = (30, 90, 240)
 TRANSIENT_JITTER_MAX_SECONDS = 15
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 MODES = ("accept-edits", "auto", "plan")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+DURATION_PART_RE = re.compile(r"(\d+)\s*([hms])", re.IGNORECASE)
+DURATION_FULL_RE = re.compile(r"^(?:\d+\s*[hms]\s*)+$", re.IGNORECASE)
+DURATION_UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1}
 RUNTIME_DEFAULTS = {
     "roadmap": "docs/Roadmap.md",
     "max_stages": 3,
     "timeout": 1200,
+    "max_duration": None,
+    "max_tokens": None,
     "mode": "accept-edits",
     "model": None,
     "effort": None,
@@ -86,29 +91,72 @@ FATAL_AUTH_HINTS = (
 )
 
 STAGE_BLOCKED_RE = re.compile(
-    r"^\s*-\s+\[!\]\s+\*\*(?P<id>[A-Za-z0-9_.-]+)\*\*\s*(?P<desc>.+?)\s*$",
+    r"^[ \t]*-[ \t]+\[!\][ \t]+\*\*(?P<id>[A-Za-z0-9_.-]+)\*\*[ \t]*(?P<desc>\S.*?)[ \t]*$",
     re.MULTILINE,
 )
 STAGE_PENDING_RE = re.compile(
-    r"^\s*-\s+\[ \]\s+\*\*(?P<id>[A-Za-z0-9_.-]+)\*\*\s*(?P<desc>.+?)\s*$",
+    r"^[ \t]*-[ \t]+\[ \][ \t]+\*\*(?P<id>[A-Za-z0-9_.-]+)\*\*[ \t]+(?P<desc>\S.*?)[ \t]*$",
     re.MULTILINE,
+)
+STAGE_INACTIVE_RE = re.compile(
+    r"^[ \t]*-[ \t]+\[[xX-]\][ \t]+\*\*(?P<id>[A-Za-z0-9_.-]+)\*\*(?:[ \t]|$)"
+)
+UNSUPPORTED_VERIFY_LABEL_RE = re.compile(
+    r"(?<!默认)(?:验证|测试命令)\s*[：:]",
+)
+CHECKBOX_LINE_RE = re.compile(r"^(?P<indent>\s*)(?P<bullet>[-*+])\s+\[(?P<mark>.?)\](?P<rest>.*)$")
+FENCE_OPEN_RE = re.compile(
+    r"^(?P<prefix>[ \t]{0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?)(?P<marker>`{3,}|~{3,})(?P<info>.*)$"
+)
+BOLD_TOKEN_RE = re.compile(r"^\s*\*\*(?P<token>[^*]+)\*\*(?P<after>.*)$")
+INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+STAGE_FLAG_RE = re.compile(r"\[(plan|checkpoint)\]", re.IGNORECASE)
+DEFAULT_VERIFY_LABEL_RE = re.compile(
+    r"(?:默认验证命令|\bDefault\s+Verify(?:\s+Command)?)\s*[：:]",
+    re.IGNORECASE,
 )
 DEFAULT_VERIFY_RE = re.compile(
     r"(?:默认验证命令|\bDefault\s+Verify(?:\s+Command)?)\s*[：:]\s*`([^`]+)`",
+    re.IGNORECASE,
+)
+STAGE_VERIFY_LABEL_RE = re.compile(
+    r"(?:验收|\bVerify)\s*[：:]",
     re.IGNORECASE,
 )
 STAGE_VERIFY_RE = re.compile(
     r"(?:验收|\bVerify)\s*[：:]\s*`([^`]+)`",
     re.IGNORECASE,
 )
+STAGE_SPEC_LABEL_RE = re.compile(
+    r"\bSpec\s*[：:]",
+    re.IGNORECASE,
+)
 STAGE_SPEC_LINK_RE = re.compile(
     r"\bSpec\s*[：:]\s*\[[^\]]*\]\(([^)]+)\)",
+    re.IGNORECASE,
+)
+ARCH_LABEL_RE = re.compile(
+    r"(?:全局契约|\bArchitecture(?:\s+Doc)?)\s*[：:]",
     re.IGNORECASE,
 )
 ARCH_LINK_RE = re.compile(
     r"(?:全局契约|\bArchitecture(?:\s+Doc)?)\s*[：:]\s*\[[^\]]*\]\(([^)]+)\)",
     re.IGNORECASE,
 )
+MANUAL_HINT_RE = re.compile(
+    r"(?:手动|人工操作|人工点击|人工登录|人工确认|人工审批|肉眼|目测|截图核对|真机|实机|扫码|弹窗确认|点击界面|\bGUI\b|\bmanual(?:ly)?\b|\bhuman\s+approval\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclasses.dataclass
+class LintIssue:
+    severity: str  # "error" | "warning"
+    code: str
+    line: int  # 1-based; 0 表示文档级问题
+    message: str
+    snippet: str = ""
 
 
 @dataclasses.dataclass
@@ -396,16 +444,68 @@ def resolve_doc_relative_path(repo: Path, base_dir: Path, raw_link: str) -> str:
         return ""
 
 
+def strip_fenced_code_blocks(text: str) -> str:
+    """将 Markdown 围栏代码块内容替换为空行，保持原行号不变，供解析与体检共享。"""
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_max_close_indent = 3
+    for raw_line in text.splitlines():
+        if in_fence:
+            stripped = raw_line.strip()
+            leading = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(4))
+            if (
+                leading <= fence_max_close_indent
+                and stripped
+                and set(stripped) == {fence_char}
+                and len(stripped) >= fence_len
+            ):
+                in_fence = False
+            out_lines.append("")
+            continue
+        fence_match = FENCE_OPEN_RE.match(raw_line)
+        if fence_match:
+            marker = fence_match.group("marker")
+            info = fence_match.group("info")
+            if marker[0] != "`" or "`" not in info:
+                prefix = fence_match.group("prefix")
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_max_close_indent = len(prefix.expandtabs(4)) + 3
+                out_lines.append("")
+                continue
+        out_lines.append(raw_line)
+    return "\n".join(out_lines)
+
+
+def _strip_inline_code(line: str) -> str:
+    return INLINE_CODE_RE.sub(" ", line)
+
+
+def _strip_inline_code_and_links(line: str) -> str:
+    return MARKDOWN_LINK_RE.sub(" ", _strip_inline_code(line))
+
+
+def has_stage_flag(line: str, flag: str) -> bool:
+    """在排除反引号与 Markdown 链接后的阶段文本中区分大小写匹配 [PLAN] / [CHECKPOINT]。"""
+    target = f"[{flag}]"
+    cleaned = _strip_inline_code_and_links(line)
+    return any(m.group(0) == target for m in STAGE_FLAG_RE.finditer(cleaned))
+
+
 def parse_roadmap(repo: Path, roadmap_path: Path) -> RoadmapMeta:
     return parse_roadmap_text(repo, roadmap_path, roadmap_path.read_text(encoding="utf-8"))
 
 
 def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta:
-    default_verify_match = DEFAULT_VERIFY_RE.search(text)
+    visible_text = strip_fenced_code_blocks(text)
+    default_verify_match = DEFAULT_VERIFY_RE.search(visible_text)
     default_verify_cmd = default_verify_match.group(1).strip() if default_verify_match else ""
 
     architecture_path = ""
-    arch_match = ARCH_LINK_RE.search(text)
+    arch_match = ARCH_LINK_RE.search(visible_text)
     if arch_match:
         resolved = resolve_doc_relative_path(repo, roadmap_path.parent, arch_match.group(1))
         if (repo / resolved).is_file():
@@ -413,7 +513,7 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
     elif (repo / "docs" / "architecture.md").is_file():
         architecture_path = "docs/architecture.md"
 
-    blocked_match = STAGE_BLOCKED_RE.search(text)
+    blocked_match = STAGE_BLOCKED_RE.search(visible_text)
     if blocked_match:
         stage = StageInfo(
             state="blocked_existing",
@@ -427,7 +527,7 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
             next_stage=stage,
         )
 
-    pending_match = STAGE_PENDING_RE.search(text)
+    pending_match = STAGE_PENDING_RE.search(visible_text)
     if not pending_match:
         return RoadmapMeta(
             default_verify_cmd=default_verify_cmd,
@@ -452,8 +552,8 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
         desc=pending_match.group("desc").strip(),
         spec_path=spec_path,
         verify_cmd=verify_cmd,
-        is_plan="[PLAN]" in line,
-        is_checkpoint="[CHECKPOINT]" in line,
+        is_plan=has_stage_flag(line, "PLAN"),
+        is_checkpoint=has_stage_flag(line, "CHECKPOINT"),
     )
     return RoadmapMeta(
         default_verify_cmd=default_verify_cmd,
@@ -462,10 +562,427 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
     )
 
 
+def _describe_malformed_stage_reason(rest: str) -> str:
+    bold = BOLD_TOKEN_RE.match(rest)
+    if not bold:
+        return "缺少加粗 StageID（需写成 `- [ ] **M1-S1** 任务描述`）"
+    token = bold.group("token")
+    after = bold.group("after")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+        if ":" in token or "：" in token:
+            return f"StageID `{token}` 中包含冒号（请去掉冒号并留空格，如 `- [ ] **M1-S1** 任务描述`）"
+        return f"StageID `{token}` 含非法字符（仅允许 ASCII 字母、数字、_、.、-，不可含空格或中文）"
+    if not after.strip():
+        return f"StageID `{token}` 缺少任务描述"
+    if not after[0].isspace():
+        return (
+            f"StageID `{token}` 后必须紧跟空格分隔（如 `- [ ] **{token}** 任务描述`，"
+            "否则完成门禁无法识别）"
+        )
+    return "未满足 `- [ ] **<StageID>** 任务描述` 格式"
+
+
+def lint_roadmap_text(
+    repo: Path,
+    roadmap_path: Path,
+    text: str,
+    *,
+    config_verify_cmd: str = "",
+    cli_verify_cmd: str | None = None,
+) -> dict[str, Any]:
+    """静态体检 Roadmap 文档的机器解析契约、链接有效性与常见写作陷阱。"""
+    visible_text = strip_fenced_code_blocks(text)
+    meta = parse_roadmap_text(repo, roadmap_path, visible_text)
+    issues: list[LintIssue] = []
+    seen_ids: dict[str, int] = {}
+    counts = {
+        "pending": 0,
+        "done": 0,
+        "blocked": 0,
+        "cancelled": 0,
+        "malformed": 0,
+    }
+
+    has_explicit_arch = False
+    seen_pending_plan = False
+    active_stage_indent: int | None = None
+    active_stage_id = ""
+
+    for lineno, raw_line in enumerate(visible_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        cb_match = CHECKBOX_LINE_RE.match(raw_line)
+        if cb_match:
+            indent_len = len(cb_match.group("indent").expandtabs(4))
+            bullet = cb_match.group("bullet")
+            mark = cb_match.group("mark")
+            rest = cb_match.group("rest")
+            active_stage_indent = None
+            active_stage_id = ""
+
+            if bullet != "-":
+                if mark in (" ", "!") or (mark == "" and "**" in rest):
+                    counts["malformed"] += 1
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="malformed_stage_line",
+                            line=lineno,
+                            message=(
+                                f"待办/阻塞行使用了 `{bullet}` 列表符，会被引擎静默忽略"
+                                "（请改用 `-`，如 `- [ ] **M1-S1** 任务描述`）"
+                            ),
+                            snippet=line,
+                        )
+                    )
+                continue
+
+            if mark == "":
+                if "**" in rest:
+                    counts["malformed"] += 1
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="malformed_stage_line",
+                            line=lineno,
+                            message="复选框 `[]` 缺少内部空格，会被引擎静默忽略（请改写为 `- [ ] **StageID** 任务描述`）",
+                            snippet=line,
+                        )
+                    )
+                continue
+
+            if mark in (" ", "!"):
+                stage_match = (
+                    STAGE_PENDING_RE.match(raw_line)
+                    if mark == " "
+                    else STAGE_BLOCKED_RE.match(raw_line)
+                )
+                if not stage_match:
+                    counts["malformed"] += 1
+                    reason = _describe_malformed_stage_reason(rest)
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="malformed_stage_line",
+                            line=lineno,
+                            message=f"待办/阻塞行会被引擎静默忽略：{reason}",
+                            snippet=line,
+                        )
+                    )
+                    continue
+
+                stage_id = stage_match.group("id").strip()
+                desc = stage_match.group("desc").strip()
+                active_stage_indent = indent_len
+                active_stage_id = stage_id
+
+                if stage_id in seen_ids:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="duplicate_stage_id",
+                            line=lineno,
+                            message=f"StageID `{stage_id}` 重复（首次出现于第 {seen_ids[stage_id]} 行）",
+                            snippet=line,
+                        )
+                    )
+                else:
+                    seen_ids[stage_id] = lineno
+
+                if mark == "!":
+                    counts["blocked"] += 1
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="blocked_stage",
+                            line=lineno,
+                            message=f"存在未解除的阻塞阶段 `{stage_id}`，自动推进会在启动前直接停机",
+                            snippet=line,
+                        )
+                    )
+                    continue
+
+                counts["pending"] += 1
+                is_plan = has_stage_flag(line, "PLAN")
+                is_checkpoint = has_stage_flag(line, "CHECKPOINT")
+
+                line_no_code = _strip_inline_code(line)
+                line_plain = _strip_inline_code_and_links(line)
+
+                for flag_match in STAGE_FLAG_RE.finditer(line_plain):
+                    token = flag_match.group(0)
+                    if token != token.upper():
+                        issues.append(
+                            LintIssue(
+                                severity="error",
+                                code="invalid_flag_case",
+                                line=lineno,
+                                message=f"控制标记 `{token}` 区分大小写，必须写作 `{token.upper()}`",
+                                snippet=line,
+                            )
+                        )
+
+                spec_match = STAGE_SPEC_LINK_RE.search(line)
+                if spec_match:
+                    raw_target = spec_match.group(1)
+                    resolved_spec = resolve_doc_relative_path(repo, roadmap_path.parent, raw_target)
+                    if not resolved_spec:
+                        issues.append(
+                            LintIssue(
+                                severity="error",
+                                code="spec_outside_repo",
+                                line=lineno,
+                                message=f"阶段 `{stage_id}` 的 Spec 链接越出仓库目录或为空：{raw_target}",
+                                snippet=line,
+                            )
+                        )
+                    elif not (repo / resolved_spec).is_file():
+                        deferred_by_plan = is_plan or seen_pending_plan
+                        hint = (
+                            "（[PLAN] 阶段若由本阶段产出可忽略）"
+                            if is_plan
+                            else "（前方存在待执行的 [PLAN] 阶段，若由其产出可忽略，执行本阶段前需确认文件已生成）"
+                            if seen_pending_plan
+                            else ""
+                        )
+                        issues.append(
+                            LintIssue(
+                                severity="warning" if deferred_by_plan else "error",
+                                code="missing_spec_file",
+                                line=lineno,
+                                message=f"阶段 `{stage_id}` 的 Spec 文件不存在：{resolved_spec}{hint}",
+                                snippet=line,
+                            )
+                        )
+                elif STAGE_SPEC_LABEL_RE.search(line_plain):
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="invalid_spec_syntax",
+                            line=lineno,
+                            message=f"阶段 `{stage_id}` 的 `Spec:` 未使用 Markdown 链接格式（应为 `Spec: [标题](相对路径)`）",
+                            snippet=line,
+                        )
+                    )
+
+                verify_match = STAGE_VERIFY_RE.search(line)
+                inline_verify = verify_match.group(1).strip() if verify_match else ""
+                if STAGE_VERIFY_LABEL_RE.search(line_no_code) and (not verify_match or not inline_verify):
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="invalid_verify_syntax",
+                            line=lineno,
+                            message=f"阶段 `{stage_id}` 的行内验收命令无效或未用反引号包裹（应为 验收：`命令` 或 Verify: `命令`）",
+                            snippet=line,
+                        )
+                    )
+                elif not verify_match and UNSUPPORTED_VERIFY_LABEL_RE.search(line_plain):
+                    issues.append(
+                        LintIssue(
+                            severity="warning",
+                            code="unsupported_verify_label",
+                            line=lineno,
+                            message=f"阶段 `{stage_id}` 使用了未识别的验证字段名（引擎仅解析 `验收:` 或 `Verify:`）",
+                            snippet=line,
+                        )
+                    )
+
+                stage_probe = StageInfo(
+                    state="pending",
+                    stage_id=stage_id,
+                    line=line,
+                    desc=desc,
+                    verify_cmd=inline_verify,
+                    is_plan=is_plan,
+                    is_checkpoint=is_checkpoint,
+                )
+                resolved_verify = resolve_verify_cmd(cli_verify_cmd, stage_probe, meta, config_verify_cmd)
+                explicit_skip = (cli_verify_cmd or "").strip().lower() == "none"
+                if not resolved_verify and not is_plan and not explicit_skip:
+                    issues.append(
+                        LintIssue(
+                            severity="warning",
+                            code="missing_verify_cmd",
+                            line=lineno,
+                            message=f"阶段 `{stage_id}` 缺少可执行验收命令（行内、头部默认验证命令与项目配置均未提供），门禁 4 将跳过独立复验",
+                            snippet=line,
+                        )
+                    )
+
+                if not is_plan:
+                    manual_match = MANUAL_HINT_RE.search(desc)
+                    if manual_match:
+                        issues.append(
+                            LintIssue(
+                                severity="warning",
+                                code="possible_manual_stage",
+                                line=lineno,
+                                message=(
+                                    f"阶段 `{stage_id}` 描述疑似包含人工交互词「{manual_match.group(0)}」，"
+                                    "若依赖人工 GUI/真机操作请移出自动队列，避免无状态 Worker 卡死"
+                                ),
+                                snippet=line,
+                            )
+                        )
+                if is_plan:
+                    seen_pending_plan = True
+            elif mark in ("x", "X", "-"):
+                inactive_match = STAGE_INACTIVE_RE.match(raw_line)
+                if inactive_match:
+                    if mark == "-":
+                        counts["cancelled"] += 1
+                    else:
+                        counts["done"] += 1
+                    stage_id = inactive_match.group("id").strip()
+                    if stage_id in seen_ids:
+                        issues.append(
+                            LintIssue(
+                                severity="error",
+                                code="duplicate_stage_id",
+                                line=lineno,
+                                message=f"StageID `{stage_id}` 重复（首次出现于第 {seen_ids[stage_id]} 行）",
+                                snippet=line,
+                            )
+                        )
+                    else:
+                        seen_ids[stage_id] = lineno
+            else:
+                if "**" in rest:
+                    issues.append(
+                        LintIssue(
+                            severity="warning",
+                            code="unknown_checkbox_mark",
+                            line=lineno,
+                            message=f"未识别的复选框标记 `[{mark}]`（引擎仅识别 `[ ]`、`[x]`、`[!]`、`[-]`）",
+                            snippet=line,
+                        )
+                    )
+            continue
+
+        if active_stage_indent is not None:
+            line_indent = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(4))
+            if line_indent > active_stage_indent:
+                if STAGE_SPEC_LABEL_RE.search(raw_line) or STAGE_VERIFY_LABEL_RE.search(raw_line):
+                    issues.append(
+                        LintIssue(
+                            severity="warning",
+                            code="multiline_stage_metadata",
+                            line=lineno,
+                            message=(
+                                f"阶段 `{active_stage_id}` 下方缩进子项包含 `Spec:` 或 `验收:`/`Verify:`，"
+                                "引擎仅解析阶段行内的元数据，请移回阶段同行"
+                            ),
+                            snippet=line,
+                        )
+                    )
+            else:
+                active_stage_indent = None
+                active_stage_id = ""
+
+        if DEFAULT_VERIFY_LABEL_RE.search(raw_line):
+            dv_match = DEFAULT_VERIFY_RE.search(raw_line)
+            if not dv_match or not dv_match.group(1).strip():
+                issues.append(
+                    LintIssue(
+                        severity="error",
+                        code="invalid_default_verify_syntax",
+                        line=lineno,
+                        message="头部默认验证命令无效或未用反引号包裹（应为 默认验证命令：`命令` 或 Default Verify: `命令`）",
+                        snippet=line,
+                    )
+                )
+
+        if ARCH_LABEL_RE.search(raw_line):
+            has_explicit_arch = True
+            arch_match = ARCH_LINK_RE.search(raw_line)
+            if not arch_match:
+                issues.append(
+                    LintIssue(
+                        severity="error",
+                        code="invalid_arch_syntax",
+                        line=lineno,
+                        message="头部全局契约未使用 Markdown 链接格式（应为 全局契约：[architecture.md](architecture.md)）",
+                        snippet=line,
+                    )
+                )
+            else:
+                raw_arch = arch_match.group(1)
+                resolved_arch = resolve_doc_relative_path(repo, roadmap_path.parent, raw_arch)
+                if not resolved_arch:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="arch_outside_repo",
+                            line=lineno,
+                            message=f"全局契约链接越出仓库目录或为空：{raw_arch}",
+                            snippet=line,
+                        )
+                    )
+                elif not (repo / resolved_arch).is_file():
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="missing_arch_file",
+                            line=lineno,
+                            message=f"全局契约文件不存在：{resolved_arch}",
+                            snippet=line,
+                        )
+                    )
+
+    if not has_explicit_arch and not (repo / "docs" / "architecture.md").is_file():
+        issues.append(
+            LintIssue(
+                severity="warning",
+                code="missing_architecture_doc",
+                line=0,
+                message="未声明 `全局契约` 且仓库无默认 `docs/architecture.md`（小项目可忽略）",
+            )
+        )
+
+    total_recognized = counts["pending"] + counts["done"] + counts["blocked"] + counts["cancelled"]
+    if total_recognized == 0 and counts["malformed"] == 0:
+        issues.append(
+            LintIssue(
+                severity="warning",
+                code="no_stages_found",
+                line=0,
+                message="文档中未检测到任何符合 `- [ ] **StageID**` 格式的阶段行（如使用标题或表格编写阶段，请改写为标准任务行）",
+            )
+        )
+
+    error_count = sum(1 for item in issues if item.severity == "error")
+    warning_count = sum(1 for item in issues if item.severity == "warning")
+    return {
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "summary": counts,
+        "issues": [dataclasses.asdict(item) for item in issues],
+    }
+
+
+def lint_roadmap(
+    repo: Path,
+    roadmap_path: Path,
+    *,
+    config_verify_cmd: str = "",
+    cli_verify_cmd: str | None = None,
+) -> dict[str, Any]:
+    return lint_roadmap_text(
+        repo,
+        roadmap_path,
+        roadmap_path.read_text(encoding="utf-8"),
+        config_verify_cmd=config_verify_cmd,
+        cli_verify_cmd=cli_verify_cmd,
+    )
+
+
 def is_stage_checked_done(roadmap_path: Path, stage_id: str) -> bool:
-    text = roadmap_path.read_text(encoding="utf-8")
+    text = strip_fenced_code_blocks(roadmap_path.read_text(encoding="utf-8"))
     pattern = re.compile(
-        rf"^\s*-\s+\[[xX]\]\s+\*\*{re.escape(stage_id)}\*\*(?:\s|$)",
+        rf"^[ \t]*-[ \t]+\[[xX]\][ \t]+\*\*{re.escape(stage_id)}\*\*(?:[ \t]|$)",
         re.MULTILINE,
     )
     return bool(pattern.search(text))
@@ -854,6 +1371,43 @@ def write_attempt_log(
     return log_path
 
 
+def parse_duration_seconds(value: Any, *, allow_disable: bool = False) -> int | None:
+    """解析时长为正整数秒；支持正整数秒或 '4h'/'90m'/'2h30m'/'1800s'，可选支持 0/'none' 关闭上限。"""
+    if isinstance(value, bool):
+        raise ValueError("不能为布尔值")
+    if isinstance(value, int):
+        if value == 0 and allow_disable:
+            return None
+        if value > 0:
+            return value
+        raise ValueError("必须为正整数秒（或传 0/none 关闭）" if allow_disable else "必须为正整数秒")
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("不能为空字符串")
+        if allow_disable and cleaned.lower() in ("0", "none"):
+            return None
+        if cleaned.isdigit():
+            seconds = int(cleaned)
+            if seconds > 0:
+                return seconds
+            raise ValueError("必须大于 0")
+        if not DURATION_FULL_RE.match(cleaned):
+            raise ValueError("格式无效，示例：14400、4h、90m、2h30m")
+        total = 0
+        seen_units: set[str] = set()
+        for amount_str, unit in DURATION_PART_RE.findall(cleaned):
+            unit_lower = unit.lower()
+            if unit_lower in seen_units:
+                raise ValueError(f"包含重复时间单位：{unit_lower}")
+            seen_units.add(unit_lower)
+            total += int(amount_str) * DURATION_UNIT_SECONDS[unit_lower]
+        if total <= 0:
+            raise ValueError("时长必须大于 0")
+        return total
+    raise ValueError("必须为正整数秒或时长字符串（如 4h / 90m / 2h30m）")
+
+
 def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[str, Any], str]:
     path = repo / (".roadmap-runner.json" if config_path is None else config_path)
     try:
@@ -867,6 +1421,7 @@ def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[s
 
     if not isinstance(config, dict):
         raise ValueError(f"配置文件 {path} 的顶层必须是 JSON 对象")
+    normalized: dict[str, Any] = dict(config)
     for key, value in config.items():
         match key:
             case "roadmap" | "model":
@@ -885,9 +1440,17 @@ def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[s
             case "max_stages":
                 valid = type(value) is int and 1 <= value <= MAX_STAGES_HARD_LIMIT
                 expected = f"1 到 {MAX_STAGES_HARD_LIMIT} 之间的整数"
-            case "timeout":
+            case "timeout" | "max_tokens":
                 valid = type(value) is int and value > 0
                 expected = "正整数"
+            case "max_duration":
+                try:
+                    normalized[key] = parse_duration_seconds(value, allow_disable=False)
+                    valid = True
+                    expected = ""
+                except ValueError as exc:
+                    valid = False
+                    expected = f"正整数秒或时长字符串（{exc}）"
             case "mode" | "effort":
                 choices = MODES if key == "mode" else EFFORT_LEVELS
                 valid = value in choices
@@ -896,14 +1459,23 @@ def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[s
                 raise ValueError(f"配置文件 {path} 包含未知字段：{key}")
         if not valid:
             raise ValueError(f"配置文件 {path} 的 {key} 必须为{expected}")
-    return config, str(path)
+    return normalized, str(path)
 
 
 def merge_runtime_config(args: argparse.Namespace, config: dict[str, Any]) -> argparse.Namespace:
     merged = argparse.Namespace(**vars(args))
     for key, default in RUNTIME_DEFAULTS.items():
-        if getattr(args, key, None) is None:
+        cli_val = getattr(args, key, None)
+        if cli_val is None:
             setattr(merged, key, config.get(key, default))
+        elif key == "max_duration":
+            setattr(merged, key, parse_duration_seconds(cli_val, allow_disable=True))
+        elif key == "max_tokens":
+            if isinstance(cli_val, bool) or not isinstance(cli_val, int):
+                raise ValueError("--max-tokens 必须为非负整数（0 表示关闭上限）")
+            if cli_val < 0:
+                raise ValueError(f"--max-tokens 必须为非负整数（0 表示关闭上限），当前为 {cli_val}")
+            setattr(merged, key, None if cli_val == 0 else cli_val)
     cli_forbidden = getattr(args, "forbid_path", None) or []
     merged.forbid_path = list(dict.fromkeys(config.get("forbid_paths", []) + cli_forbidden))
     return merged
@@ -939,11 +1511,13 @@ def run_roadmap_pipeline(
     verify_executor: Callable[[Path, str, int], ProcessResult] = run_verify_command,
     sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[], float] | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[int, dict[str, Any]]:
     repo = Path(args.repo).resolve()
     schema_path = Path(args.schema).resolve()
     prompt_template_path = Path(args.prompt_template).resolve()
     handoff_template_path = Path(args.handoff_template).resolve()
+    pipeline_started = clock_fn()
 
     report: dict[str, Any] = {
         "overall_status": "failed",
@@ -956,6 +1530,7 @@ def run_roadmap_pipeline(
         "stopped_reason": "",
         "log_files": [],
         "total_tokens": 0,
+        "elapsed_seconds": 0.0,
     }
 
     if not repo.is_dir():
@@ -967,11 +1542,10 @@ def run_roadmap_pipeline(
         if repo != toplevel:
             raise ValueError(f"请传入仓库根目录：{toplevel}")
         config, report["config_path"] = load_repo_config(repo, getattr(args, "config", None))
+        args = merge_runtime_config(args, config)
     except (RuntimeError, ValueError) as exc:
         report["stopped_reason"] = str(exc)
         return 1, report
-
-    args = merge_runtime_config(args, config)
     protected_branches = config.get("protected_branches", [])
     allow_branches = config.get("allow_branches", [])
     config_verify = config.get("default_verify_cmd", "")
@@ -999,6 +1573,29 @@ def run_roadmap_pipeline(
     if not roadmap_path.is_file():
         report["stopped_reason"] = f"未找到 Roadmap 文件：{roadmap_path}"
         return 1, report
+
+    if getattr(args, "lint", False):
+        report["branch"] = get_current_branch(repo)
+        try:
+            lint_result = lint_roadmap(
+                repo,
+                roadmap_path,
+                config_verify_cmd=config_verify,
+                cli_verify_cmd=args.verify_cmd,
+            )
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            report["stopped_reason"] = str(exc)
+            return 1, report
+        report["lint"] = lint_result
+        if lint_result["error_count"] > 0:
+            report["overall_status"] = "lint_failed"
+            report["stopped_reason"] = (
+                f"Roadmap 静态体检未通过：{lint_result['error_count']} 个错误，"
+                f"{lint_result['warning_count']} 个警告。"
+            )
+            return 1, report
+        report["overall_status"] = "lint_passed"
+        return 0, report
 
     for req_file, label in (
         (schema_path, "JSON Schema"),
@@ -1053,11 +1650,20 @@ def run_roadmap_pipeline(
 
     if args.dry_run:
         try:
-            meta = parse_roadmap(repo, roadmap_path)
+            roadmap_text = roadmap_path.read_text(encoding="utf-8")
+            meta = parse_roadmap_text(repo, roadmap_path, roadmap_text)
+            lint_result = lint_roadmap_text(
+                repo,
+                roadmap_path,
+                roadmap_text,
+                config_verify_cmd=config_verify,
+                cli_verify_cmd=args.verify_cmd,
+            )
             resume_reason, _ = reconcile_dirty(meta) if initial_changed else ("", "")
         except (RuntimeError, OSError, UnicodeDecodeError) as exc:
             report["stopped_reason"] = str(exc)
             return 1, report
+        report["lint"] = lint_result
         stage = meta.next_stage
         if stage.state == "blocked_existing":
             report["overall_status"] = "blocked_existing"
@@ -1088,7 +1694,13 @@ def run_roadmap_pipeline(
         report["overall_status"] = "dry_run"
         report["next_stage"] = dataclasses.asdict(stage)
         report["resolved_verify_cmd"] = verify_cmd
+        report["resolved_limits"] = {
+            "max_stages": args.max_stages,
+            "max_duration": args.max_duration,
+            "max_tokens": args.max_tokens,
+        }
         report["rendered_prompt"] = prompt
+        report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
         return 0, report
 
     safe_repo_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo.name) or "repo"
@@ -1113,9 +1725,10 @@ def run_roadmap_pipeline(
                 initial_text = head_snapshot.stdout
             elif head_snapshot.returncode == 124:
                 raise RuntimeError("读取 HEAD Roadmap 超时")
-        initial_default_verify_cmd = parse_roadmap_text(repo, roadmap_path, initial_text).default_verify_cmd
+        initial_visible_text = strip_fenced_code_blocks(initial_text)
+        initial_default_verify_cmd = parse_roadmap_text(repo, roadmap_path, initial_visible_text).default_verify_cmd
         initial_commands = {}
-        for match in STAGE_PENDING_RE.finditer(initial_text):
+        for match in STAGE_PENDING_RE.finditer(initial_visible_text):
             inline = STAGE_VERIFY_RE.search(match.group(0))
             initial_commands[match["id"]] = inline.group(1).strip() if inline else ""
         last_committed_handoff = ""
@@ -1150,8 +1763,8 @@ def run_roadmap_pipeline(
                     return 1, report
 
             other_pending_before = (
-                {m["id"] for m in STAGE_PENDING_RE.finditer(roadmap_before_text)}
-                | {m["id"] for m in STAGE_PENDING_RE.finditer(head_roadmap_text)}
+                {m["id"] for m in STAGE_PENDING_RE.finditer(strip_fenced_code_blocks(roadmap_before_text))}
+                | {m["id"] for m in STAGE_PENDING_RE.finditer(strip_fenced_code_blocks(head_roadmap_text))}
             ) - {stage.stage_id}
             if not resume_reason:
                 stage.verify_cmd = initial_commands.get(stage.stage_id, stage.verify_cmd)
@@ -1460,6 +2073,36 @@ def run_roadmap_pipeline(
                 )
                 return 0, report
 
+            # 阶段提交完成后检查总时长与总 Token 预算熔断（避免中途中断留脏工作区）
+            elapsed_now = max(0.0, clock_fn() - pipeline_started)
+            report["elapsed_seconds"] = round(elapsed_now, 3)
+            duration_hit = args.max_duration is not None and elapsed_now >= args.max_duration
+            tokens_hit = args.max_tokens is not None and report["total_tokens"] >= args.max_tokens
+            if (duration_hit or tokens_hit) and stage_index + 1 < args.max_stages:
+                budget_meta = parse_roadmap(repo, roadmap_path)
+                if budget_meta.next_stage.state == "blocked_existing":
+                    report["overall_status"] = "blocked_existing"
+                    report["stopped_stage_id"] = budget_meta.next_stage.stage_id
+                    report["stopped_reason"] = f"检测到未解除的阻塞阶段：{budget_meta.next_stage.line}"
+                    return 2, report
+                if budget_meta.next_stage.state == "all_done":
+                    report["overall_status"] = "all_done"
+                    return 0, report
+                report["stopped_stage_id"] = budget_meta.next_stage.stage_id
+                if duration_hit:
+                    report["overall_status"] = "max_duration_reached"
+                    report["stopped_reason"] = (
+                        f"已达到总时长上限 --max-duration={args.max_duration}s（已用 {elapsed_now:.1f}s），"
+                        f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。"
+                    )
+                else:
+                    report["overall_status"] = "max_tokens_reached"
+                    report["stopped_reason"] = (
+                        f"已达到总 Token 预算上限 --max-tokens={args.max_tokens}（已累计 {report['total_tokens']}），"
+                        f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。"
+                    )
+                return 0, report
+
         # 跑满 max_stages 后检查是否恰好全部完成
         current_stage_id = ""
         final_meta = parse_roadmap(repo, roadmap_path)
@@ -1484,6 +2127,7 @@ def run_roadmap_pipeline(
         report["stopped_reason"] = str(exc)
         return 1, report
     finally:
+        report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
         lock.release()
 
 
@@ -1494,8 +2138,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", default=".", help="目标 Git 仓库路径（默认当前目录）")
     parser.add_argument("--config", default=None, help="项目配置路径，相对目标仓库（默认 .roadmap-runner.json）")
     parser.add_argument("--roadmap", default=None, help="Roadmap 相对路径（默认 docs/Roadmap.md）")
-    parser.add_argument("--max-stages", type=int, default=None, help="单次最多推进阶段数（1–8，默认 3）")
+    parser.add_argument(
+        "--max-stages",
+        type=int,
+        default=None,
+        help=f"单次最多推进阶段数（1–{MAX_STAGES_HARD_LIMIT}，默认 3）",
+    )
     parser.add_argument("--timeout", type=int, default=None, help="单阶段超时秒数（默认 1200）")
+    parser.add_argument(
+        "--max-duration",
+        default=None,
+        help="整批总墙钟时长上限（如 4h / 90m / 14400；传 0 或 none 可覆盖关闭配置上限，优先级最高）",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="整批累计 Token 预算上限（正整数；传 0 可覆盖关闭配置上限，优先级最高）",
+    )
     parser.add_argument("--model", default=None, help="透传给 agy --model 的模型 ID")
     parser.add_argument(
         "--effort",
@@ -1548,16 +2208,62 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="交接文档模板路径",
     )
     parser.add_argument("--report-json", default=None, help="将结构化战报写入指定 JSON 文件")
+    parser.add_argument("--lint", action="store_true", help="仅静态体检 Roadmap 格式、链接与解析契约（不调用 agy、不改文件）")
     parser.add_argument("--dry-run", action="store_true", help="仅解析下一阶段并打印拼装好的 Prompt")
     return parser
 
 
+def _print_lint_issues(roadmap_rel: str, lint_result: dict[str, Any], *, prefix: str = "") -> None:
+    for item in lint_result.get("issues", []):
+        level = "ERROR" if item.get("severity") == "error" else "WARN"
+        tag = f"[{prefix}{level}]"
+        line_no = item.get("line", 0)
+        loc = f"{roadmap_rel}:{line_no}" if line_no else roadmap_rel
+        code = item.get("code", "")
+        code_part = f" ({code})" if code else ""
+        print(f"{tag:<12} {loc}{code_part} {item.get('message', '')}")
+
+
 def print_summary(report: dict[str, Any]) -> None:
     status = report.get("overall_status", "unknown")
+    lint_result = report.get("lint")
+    roadmap_rel = report.get("roadmap", "docs/Roadmap.md")
+
+    if status in ("lint_passed", "lint_failed"):
+        summary = (lint_result or {}).get("summary", {})
+        print(
+            f"[LINT] Roadmap: {roadmap_rel} | "
+            f"pending={summary.get('pending', 0)}, done={summary.get('done', 0)}, "
+            f"blocked={summary.get('blocked', 0)}, cancelled={summary.get('cancelled', 0)}, "
+            f"malformed={summary.get('malformed', 0)}"
+        )
+        if lint_result:
+            _print_lint_issues(roadmap_rel, lint_result)
+            errs = lint_result.get("error_count", 0)
+            warns = lint_result.get("warning_count", 0)
+            verdict = "通过" if errs == 0 else "未通过"
+            print(f"[LINT] 结果：{errs} 个错误，{warns} 个警告（{verdict}）")
+        return
+
     if status == "dry_run":
         stage = report.get("next_stage", {})
-        print(f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | Roadmap: {report['roadmap']} | "
-              f"独立复验: {report.get('resolved_verify_cmd') or '（无）'}")
+        limits = report.get("resolved_limits") or {}
+        limit_parts = []
+        if limits.get("max_stages") is not None:
+            limit_parts.append(f"max_stages={limits['max_stages']}")
+        if limits.get("max_duration") is not None:
+            limit_parts.append(f"max_duration={limits['max_duration']}s")
+        if limits.get("max_tokens") is not None:
+            limit_parts.append(f"max_tokens={limits['max_tokens']}")
+        limit_str = f" | 预算上限: {', '.join(limit_parts)}" if limit_parts else ""
+        print(f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | Roadmap: {roadmap_rel} | "
+              f"独立复验: {report.get('resolved_verify_cmd') or '（无）'}{limit_str}")
+        if lint_result and (lint_result.get("error_count", 0) or lint_result.get("warning_count", 0)):
+            print(
+                f"[DRY-RUN] 附带体检提示：{lint_result['error_count']} 个错误，"
+                f"{lint_result['warning_count']} 个警告（建议先运行 --lint 排查）"
+            )
+            _print_lint_issues(roadmap_rel, lint_result, prefix="LINT-")
         print("--- 拼装 Prompt 预览 ---")
         print(report.get("rendered_prompt", ""))
         return
@@ -1573,6 +2279,12 @@ def print_summary(report: dict[str, Any]) -> None:
         )
     if report.get("stopped_reason"):
         print(f"[STOP] {report['stopped_reason']}")
+    if lint_result and (lint_result.get("error_count", 0) or lint_result.get("warning_count", 0)):
+        print(
+            f"[LINT] 检测到格式体检问题：{lint_result['error_count']} 个错误，"
+            f"{lint_result['warning_count']} 个警告"
+        )
+        _print_lint_issues(roadmap_rel, lint_result, prefix="LINT-")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -39,13 +39,16 @@ At minimum, add a `docs/Roadmap.md` file in your target repository (see the [Usa
 - [ ] **M1-S2** [CHECKPOINT] Integration tests and human review pause
 ```
 
-### 2. Dry Run & Run Stages
+### 2. Lint, Dry Run & Run Stages
 
 ```bash
-# 1) Dry run (no agy call — inspect parsed stage & rendered prompt)
+# 1) Static lint (no agy call — reports line-numbered syntax/link/duplicate-ID issues)
+python3 scripts/run_roadmap.py --repo /path/to/target-repo --lint
+
+# 2) Dry run (no agy call — inspects parsed stage, lint warnings, and rendered prompt)
 python3 scripts/run_roadmap.py --repo /path/to/target-repo --dry-run
 
-# 2) Switch to a feature branch first, then advance up to 4 stages
+# 3) Switch to a feature branch first, then advance up to 4 stages
 python3 scripts/run_roadmap.py \
   --repo /path/to/target-repo \
   --max-stages 4 \
@@ -55,6 +58,7 @@ python3 scripts/run_roadmap.py \
 
 ```powershell
 # PowerShell equivalent
+python scripts/run_roadmap.py --repo /path/to/target-repo --lint
 python scripts/run_roadmap.py --repo /path/to/target-repo --dry-run
 python scripts/run_roadmap.py --repo /path/to/target-repo --max-stages 4 --mode accept-edits
 ```
@@ -80,7 +84,7 @@ Copy these 5 runtime files preserving their relative paths into your skills dire
 - **Verification safety & baseline lock**: Gate 4 executes the resolved verification command via the system shell—**never run blindly on untrusted repos**; always inspect `resolved_verify_cmd` with `--dry-run` first. Pending verify baselines are locked at startup to prevent worker tampering.
 - **Dirty-worktree resume**: If an interrupted run leaves partial changes, inspect `git status` / `git diff` and pass `--resume-dirty` to continue safely.
 - **Personal global rules guard**: The runner injects `ROADMAP_RUNNER_ACTIVE=1` and `--disable-slash-commands`. If your global `AGENTS.md` / `GEMINI.md` instructs agents to auto-commit or trigger cross-agent reviews, add a guard telling workers to skip those actions when `ROADMAP_RUNNER_ACTIVE=1`.
-- **Exit codes & logs**: `0` clean completion / `checkpoint_paused` / `max_stages_reached`; `2` human blocker (`- [!]` or worker `blocked`); `1` preflight/config/auth/timeout/gate failure. Raw logs live in `%TEMP%/roadmap-runner-logs/<repo-name>/` (`$TMPDIR` on macOS/Linux) and locks in `<git-dir>/roadmap-runner.lock`.
+- **Exit codes & logs**: `0` clean completion / `checkpoint_paused` / `max_stages_reached` / `max_duration_reached` / `max_tokens_reached`; `2` human blocker (`- [!]` or worker `blocked`); `1` preflight/config/auth/timeout/gate failure. Raw logs live in `%TEMP%/roadmap-runner-logs/<repo-name>/` (`$TMPDIR` on macOS/Linux) and locks in `<git-dir>/roadmap-runner.lock`.
 
 ---
 
@@ -88,7 +92,7 @@ Copy these 5 runtime files preserving their relative paths into your skills dire
 
 | Document / Path | Description |
 | :--- | :--- |
-| [Usage & Config Manual](docs/使用与配置手册.md) | **(ZH)** Full three-layer layout, `Roadmap.md` parsing syntax, all 16 CLI flags, `.roadmap-runner.json`, and troubleshooting |
+| [Usage & Config Manual](docs/使用与配置手册.md) | **(ZH)** Full three-layer layout, `Roadmap.md` parsing syntax, all 19 CLI flags (including `--lint`, `--max-duration`, `--max-tokens`), `.roadmap-runner.json`, and troubleshooting |
 | [Motivation & Execution Flow](docs/设计动机与流程图.md) | **(ZH)** Pain-point comparison, when to use/not use, full Mermaid flowchart, and five-gate internals |
 | [Architecture Contract](docs/architecture.md) | **(ZH)** Architecture contract, `agy` CLI protocol, JSON Schema validation, and gate data flow |
 | [Project Roadmap](docs/Roadmap.md) | **(ZH)** Evolution milestones and stage specs/handoffs ([specs](docs/specs/) / [handoff](docs/handoff/)) |

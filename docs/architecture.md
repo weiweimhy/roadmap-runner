@@ -49,7 +49,7 @@
 
 ### 3.2 `.roadmap-runner.json` 配置优先级
 
-- **运行参数**：显式 CLI 参数 > `.roadmap-runner.json` > 内置默认值（`roadmap=docs/Roadmap.md`、`max_stages=3`、`timeout=1200`、`mode=accept-edits`）。
+- **运行参数**：显式 CLI 参数 > `.roadmap-runner.json` > 内置默认值（`roadmap=docs/Roadmap.md`、`max_stages=3`（硬上限 `50`）、`timeout=1200`、`max_duration=None`、`max_tokens=None`、`mode=accept-edits`；CLI 传 `--max-duration 0|none` 或 `--max-tokens 0` 可覆写关闭配置上限）。
 - **独立复验命令**：`--verify-cmd` > 阶段行内 `验收` > Roadmap 头部 `默认验证命令` > 配置 `default_verify_cmd`；传 `--verify-cmd none` 显式跳过。
 - **禁改路径与敏感文件**：配置 `forbid_paths` 与 CLI `--forbid-path` 取并集；内置敏感文件正则（`.env*` 排除 `.env.example`/`.sample`/`.template`、私钥/证书、认证缓存）始终生效且不可关闭。
 - **分支保护与白名单**：`protected_branches` 按精确分支名拦截，`--allow-main` 仅豁免内置 `main` / `master`；配置非空 `allow_branches` 时采用区分大小写的 `fnmatch` 白名单，须至少命中一项且 `--allow-main` 无法绕过。
@@ -83,6 +83,8 @@ flowchart LR
 | `dry_run` | `0` | `--dry-run` 干跑解析完成，未调用 `agy` |
 | `checkpoint_paused` | `0` | 当前 `[CHECKPOINT]` 阶段已通过门禁并提交，停机等待人工验收 |
 | `max_stages_reached` | `0` | 已达到本轮 `max_stages` 上限，正常收口 |
+| `max_duration_reached` | `0` | 阶段提交后累计耗时已达 `max_duration` 总时长上限，优雅收口 |
+| `max_tokens_reached` | `0` | 阶段提交后累计 Token 已达 `max_tokens` 预算上限，优雅收口 |
 | `blocked_existing` | `2` | Roadmap 已存在未解除的 `- [!]` 阻塞项，拒绝继续推进 |
 | `blocked` | `2` | Worker 主动上报阻塞（如两轮止损或重大歧义），等待人工决策 |
 | `failed` | `1` | 前置检查失败、配置无效、致命/超时异常或门禁校验未通过 |
