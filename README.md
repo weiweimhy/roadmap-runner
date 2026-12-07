@@ -1,27 +1,55 @@
-# Antigravity Roadmap 自动推进器 (`roadmap-runner`)
+# Antigravity Roadmap Runner (`roadmap-runner`)
 
 **中文** | [English](README_EN.md) · 协议：[MIT License](LICENSE)
 
-基于「**磁盘存状态 + 每阶段独立干净 `agy` 进程 + 外部 Python 确定性门禁与本地提交**」的长周期 AI 编程任务自动推进器。
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-2EA043)
+![Antigravity CLI](https://img.shields.io/badge/Runtime-Antigravity%20CLI%20%28agy%29-1F6FEB)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-- **当前状态**：M1 + M2 全部完成（核心编排引擎、项目级配置与 Skill 白名单分发均已就绪），详见 [docs/Roadmap.md](docs/Roadmap.md)。
-- **零第三方依赖**：仅依赖 Python 3.10+ 标准库、`git` 与 `agy` CLI（Antigravity CLI）。
-- **双形态兼容**：本仓库完整维护工程代码、测试与演进文档；作为 Agent Skill 分发时仅导出 5 个运行时核心文件，开箱独立运行。
+**把多阶段开发清单（`docs/Roadmap.md`）交给 AI 自动推进——每个阶段拉起全新干净的 `agy` 进程编码、由外部脚本独立重跑测试、验证通过后自动本地 `git commit`，不靠长对话硬撑，也不怕 AI 乱推代码。**
+
+> 仅依赖 Python 3.10+ 标准库、`git` 与 `agy` CLI（零第三方依赖）。既可直接作为 **CLI 工具**在终端运行，也可安装为 **Agent Skill** 在 Antigravity 对话中触发。
 
 ---
 
-## 核心能力
+## 它能帮你做什么？
 
-- **零上下文漂移**：每阶段拉起全新无状态 `agy` 进程，仅注入当前阶段最小必要磁盘上下文，不积累会话垃圾、不预读未来阶段。
-- **五道提交前确定性门禁**：外部脚本强制校验结构化 JSON 输出、非空变更与敏感/禁改文件、交接文档（`>= 100` 字节）与 Roadmap `[x]` 勾选，并**独立重跑验收命令**后才允许本地提交。
-- **故障分级与半成品续跑**：429/EOF/502–504 指数退避重试（`30s -> 90s -> 240s` + 抖动）；验证失败带末尾 80 行 stderr 定点修复 1 次，仍败两轮止损；鉴权/配额/超时 0 重试停机保留现场，支持 `--resume-dirty` 续跑。
-- **人机协同与硬安全红线**：支持 `[PLAN]` 自动细化施工图与 `[CHECKPOINT]` 里程碑自动停机验收；编排器自身**严禁**执行 `git push` / `rebase` / `reset --hard` / `clean -fd`，原日志仅写系统临时目录。
+你只需要在目标项目里维护一份带勾选框的 `docs/Roadmap.md`（写清每个阶段要做什么、用什么命令验收），然后启动 `roadmap-runner`：
+
+```text
+docs/Roadmap.md（待办阶段清单）
+        │
+        ▼
+  1. 读取下一个未完成阶段 + 上一阶段交接记录
+  2. 拉起全新无状态 agy 进程执行当前阶段（不积累长对话噪音）
+  3. 外部 Python 门禁独立校验：
+     JSON 输出契约 → diff 与敏感文件检查 → 独立重跑验收命令 → 交接与 [x] 勾选
+        │
+   ┌────┴────┐
+  通过      失败 / 命中 [CHECKPOINT]
+   │         │
+本地 commit  测试失败自动带报错定点修复 1 次；仍败或遇检查点则停机保留现场
+   │
+   └──► 自动进入下一阶段（直到达成批次上限或全部完成）
+```
+
+## 为什么不用单次长对话让 AI 一直写？
+
+| 常见痛点 | `roadmap-runner` 的做法 |
+| :--- | :--- |
+| **对话越长越容易失忆、跑偏** | **每阶段开新进程**：状态全落在磁盘（Roadmap / Spec / Handoff），每阶段只喂最小上下文，绝不预读未来阶段 |
+| **AI 嘴上说“测试过了”，实际没跑或改坏了** | **五道提交前确定性门禁**：外部脚本独立重跑验收命令并校验结构化输出、交接文档与 `[x]` 勾选，不轻信 AI 自述 |
+| **怕无人值守乱 `push` 或误提交 `.env` 密钥** | **硬安全红线**：默认拦截 `main`/`master` 与密钥/凭证文件，**严禁**执行 `git push` / `rebase` / `reset --hard` / `clean -fd`，原日志仅落系统临时目录 |
+| **跑一半遇到限流、断连或报错白费进度** | **分级容错与续跑**：网络/限流自动指数退避重试；验收失败定向修复 1 次即两轮止损；鉴权/超时立即停机保留现场，支持 `--resume-dirty` 续跑 |
 
 > **适用场景**：已拆解好里程碑清单、具备可执行自动化测试/构建命令的中长期项目。**不适合**需求高度模糊的探索式原型、无任何自动化校验的主观改动，或需直接联动远程自动部署的生产变更。
 
 ---
 
 ## 快速开始
+
+支持两种使用方式：**① 直接用 CLI 运行**（按下方步骤 1–2，推荐先体验）；**② 安装为 Agent Skill**（见步骤 4，之后可在 Antigravity 主会话中直接让它帮你体检并推进项目）。
 
 ### 前置条件
 

@@ -2,26 +2,54 @@
 
 [中文](README.md) | **English** · License: [MIT](LICENSE)
 
-A zero-dependency autonomous roadmap orchestrator for **Antigravity CLI (`agy`)**, built on three core principles: **state on disk + a fresh stateless `agy` worker per stage + external deterministic Python gates & local-only Git commits**.
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-2EA043)
+![Antigravity CLI](https://img.shields.io/badge/Runtime-Antigravity%20CLI%20%28agy%29-1F6FEB)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-- **Current status**: M1 + M2 complete (core orchestration engine, repo-level `.roadmap-runner.json`, and whitelisted Skill export). See [docs/Roadmap.md](docs/Roadmap.md) (ZH).
-- **Zero third-party dependencies**: Pure Python 3.10+ standard library, `git`, and `agy` CLI.
-- **Dual-form layout**: Full engineering repo with deterministic unit/failure-drill tests; exports cleanly as a self-contained 5-file Agent Skill.
+**Hand a multi-stage `docs/Roadmap.md` checklist to AI and let it ship stage by stage—each stage runs in a fresh `agy` process, gets verified independently by external test commands, and produces a clean local `git commit` without long-chat context drift or risky pushes.**
+
+> Powered purely by Python 3.10+ standard library, `git`, and **Antigravity CLI (`agy`)** (zero third-party dependencies). Use it directly as a **standalone CLI** or install it as an **Agent Skill** inside Antigravity sessions.
 
 ---
 
-## Core Capabilities
+## What It Does
 
-- **Zero context drift**: Spawns a fresh stateless `agy` worker per stage with only the minimal disk context (`Roadmap.md`, `architecture.md`, current stage `spec`, latest `handoff`, and last 3 `git log` entries)—never pre-reading future specs.
-- **Five deterministic pre-commit gates**: Independently validates structured JSON Schema output, non-empty & safe diffs (blocking `.env*`, keys, auth caches, and custom `forbid_paths`), a real handoff note (`>= 100` bytes) + Roadmap `[x]` checkmark, and **re-runs the verification command** before committing locally.
-- **Tiered failure handling & dirty-worktree resume**: Exponential backoff (`30s -> 90s -> 240s` + jitter) on `429`/EOF/`502–504`; 1 targeted fix retry with the last 80 lines of failed verification output (then hard stop); 0 retries on auth/quota/timeout errors while preserving workspace changes for `--resume-dirty`.
-- **Human-in-the-loop & hard safety boundaries**: Supports `[PLAN]` spec refinement and `[CHECKPOINT]` human-review pauses. The runner **never** executes `git push`, `rebase`, `reset --hard`, or `clean -fd`, and isolates raw logs under `%TEMP%` / `$TMPDIR`.
+Maintain a Markdown checklist (`docs/Roadmap.md`) listing your stages and verification commands, then run `roadmap-runner`:
+
+```text
+docs/Roadmap.md (staged checklist)
+        │
+        ▼
+  1. Parse the next pending stage + latest handoff note
+  2. Spawn a fresh, stateless agy worker for this stage only (no chat bloat)
+  3. External Python gates verify independently:
+     JSON contract → diff & secret safety → re-run verify command → handoff & [x] tick
+        │
+   ┌────┴────┐
+  Pass      Fail / hits [CHECKPOINT]
+   │         │
+Local commit Targeted 1-retry fix with stderr; hard-stop & preserve worktree if still failing
+   │
+   └──► Advance to the next stage (until batch limit or all stages complete)
+```
+
+## Why Not Just Use One Long AI Chat?
+
+| Common Pain Point | How `roadmap-runner` Solves It |
+| :--- | :--- |
+| **Long chats lose context and drift off-spec** | **Fresh worker per stage**: All state lives on disk (Roadmap / Spec / Handoff); each worker receives only the minimal context for the current stage and never pre-reads future stages |
+| **AI claims "tests pass" without running or verifying them** | **Five deterministic pre-commit gates**: External Python checks structured JSON output, real handoff notes, Roadmap `[x]` ticks, and **independently re-runs the verification command** before committing |
+| **Unattended runs might push to remote or commit secrets** | **Hard safety boundaries**: Blocks `main`/`master` and sensitive files (`.env*`, keys, auth caches) by default; **never** runs `git push`, `rebase`, `reset --hard`, or `clean -fd`; raw logs stay in `%TEMP%` / `$TMPDIR` |
+| **Rate limits or errors halfway through waste progress** | **Tiered recovery & resume**: Exponential backoff on transient `429`/EOF/`502–504` errors; 1 targeted fix attempt on test failure then hard stop; immediate stop preserving partial changes for `--resume-dirty` |
 
 > **When to use**: Multi-stage projects with clear milestones and automated test/build commands. **Poor fit** for vague exploratory prototyping, purely subjective changes without automated checks, or unattended production deploys.
 
 ---
 
 ## Quick Start
+
+Two ways to use it: **1) Run directly via CLI** (Steps 1–2 below, fastest way to try), or **2) Install as an Agent Skill** (Step 4) to trigger roadmap linting and autonomous runs from an Antigravity chat.
 
 ### Prerequisites
 
