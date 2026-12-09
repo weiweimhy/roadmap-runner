@@ -1,6 +1,6 @@
 # roadmap-runner 演进 Roadmap
 
-- **当前状态**：M1 + M2 全部完成，无待执行阶段。**下一步**：需发布时，按 [维护与分发指南](维护与分发.md#2-接入-agent-skills-分发与多机部署) 同步至外部源仓；不属于本轮自动推进。
+- **当前状态**：M1 + M2 已全部完成；M3（权限继承、分支与长跑体验增强）已定稿并完成架构评审。**下一步**：开启新会话从 `M3-S1` 依次推进至 `M3-S2`（完成后按 [维护与分发指南](维护与分发.md#2-接入-agent-skills-分发与多机部署) 同步至外部源仓与本机 `~/.agents/skills/roadmap-runner`）。
 - 全局契约：[architecture.md](architecture.md)
 - 默认验证命令：`python -m unittest discover -s tests -v`
 - 自动推进策略：单批上限 4 阶段；仅本地 commit，严禁 push
@@ -15,3 +15,17 @@
 
 - [x] **M2-S1** 支持从目标仓库 `.roadmap-runner.json` 读取项目级默认验证命令、禁改路径与分支白名单 | Spec：[M2-S1](specs/M2-S1-repo-config.md) | 验收：`python -m unittest discover -s tests -v` | 交接：[M2-S1](handoff/M2-S1-repo-config.md)
 - [x] **M2-S2** 增加全局规则同步指引与接入 `agent-skills` 分发脚本 | Spec：[M2-S2](specs/M2-S2-distribution-and-rules.md) | 验收：`python -m unittest discover -s tests -v` | 交接：[M2-S2](handoff/M2-S2-distribution-and-rules.md)
+
+## M3：权限继承、分支与长跑体验增强
+
+- [ ] **M3-S1** 升级分支通配符与干跑提示、支持 `[PLAN]` 与行内 `none` 验收及基线锁定、对齐 Prompt 与 Skill 契约 | Spec：[M3-S1](specs/M3-S1-branch-plan-prompt-alignment.md) | 验收：`python -m unittest discover -s tests -v`
+- [ ] **M3-S2** 实现宿主权限原子继承（`--inherit-host-permissions`）、实时进度、安全增量战报、`blocked` 只读核验与引擎内部拆分 | Spec：[M3-S2](specs/M3-S2-host-permissions-and-observability.md) | 验收：`python -m unittest discover -s tests -v`
+
+## 远期候选项（暂不纳入自动队列）
+
+| 候选项 | 说明 |
+| :--- | :--- |
+| `[PLAN]` 差异化模型与思考档位 | 在 `.roadmap-runner.json` 支持 `plan_model` / `plan_effort` 按阶段角色差异化配置 |
+| 变更规模防跑偏护栏 | 可选 `max_changed_files` 阈值，单阶段变更文件过多时暂停交人工审阅 |
+| 跨次停机现场记忆 | 在 `<git-dir>` 持久化最近停机上下文并严格校验 `stage_id + branch + HEAD` 后供 `--resume-dirty` 注入 |
+| `--worktree` 自动隔离 | 自动创建独立 `git worktree` 与短命分支执行无人值守批次（M3-S1 先在文档补充手动最佳实践） |
