@@ -1,6 +1,6 @@
 # roadmap-runner 演进 Roadmap
 
-- **当前状态**：M1 + M2 已全部完成；M3（权限继承、分支与长跑体验增强）已定稿并完成架构评审。**下一步**：开启新会话从 `M3-S1` 依次推进至 `M3-S2`（完成后按 [维护与分发指南](维护与分发.md#2-接入-agent-skills-分发与多机部署) 同步至外部源仓与本机 `~/.agents/skills/roadmap-runner`）。
+- **当前状态**：M1 + M2 + M3 已全部完成（89 项标准库单测全绿）。**下一步**：审阅并提交本次 M3 变更，随后按 [维护与分发指南](维护与分发.md#2-接入-agent-skills-分发与多机部署) 同步至外部 `agent-skills` 源仓与本机 `~/.agents/skills/roadmap-runner`。
 - 全局契约：[architecture.md](architecture.md)
 - 默认验证命令：`python -m unittest discover -s tests -v`
 - 自动推进策略：单批上限 4 阶段；仅本地 commit，严禁 push
@@ -18,8 +18,8 @@
 
 ## M3：权限继承、分支与长跑体验增强
 
-- [ ] **M3-S1** 升级分支通配符与干跑提示、支持 `[PLAN]` 与行内 `none` 验收及基线锁定、对齐 Prompt 与 Skill 契约 | Spec：[M3-S1](specs/M3-S1-branch-plan-prompt-alignment.md) | 验收：`python -m unittest discover -s tests -v`
-- [ ] **M3-S2** 实现宿主权限原子继承（`--inherit-host-permissions`）、实时进度、安全增量战报、`blocked` 只读核验与引擎内部拆分 | Spec：[M3-S2](specs/M3-S2-host-permissions-and-observability.md) | 验收：`python -m unittest discover -s tests -v`
+- [x] **M3-S1** 升级分支通配符与干跑提示、支持 `[PLAN]` 与行内 `none` 验收及基线锁定、对齐 Prompt 与 Skill 契约 | Spec：[M3-S1](specs/M3-S1-branch-plan-prompt-alignment.md) | 验收：`python -m unittest discover -s tests -v` | 交接：[M3-S1](handoff/M3-S1-branch-plan-prompt-alignment.md)
+- [x] **M3-S2** 实现宿主权限原子继承（`--inherit-host-permissions`）、实时进度、安全增量战报、`blocked` 只读核验与引擎内部拆分 | Spec：[M3-S2](specs/M3-S2-host-permissions-and-observability.md) | 验收：`python -m unittest discover -s tests -v` | 交接：[M3-S2](handoff/M3-S2-host-permissions-and-observability.md)
 
 ## 远期候选项（暂不纳入自动队列）
 

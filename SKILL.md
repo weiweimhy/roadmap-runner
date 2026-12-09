@@ -54,26 +54,26 @@ python "<skill-root>\scripts\run_roadmap.py" --repo "<repo-abs-path>" --lint
 
 1. 确认项目配置来源（默认可选的 `.roadmap-runner.json`；`--config` 可指定相对目标仓库的路径或绝对路径）。按 `--roadmap` > 配置的 `roadmap` > `docs/Roadmap.md` 找到 Roadmap，确认不含未解除的 `- [!]` 阻塞阶段；
 2. 检查 `git status --porcelain` 工作区干净（若存在上次中断留下的半成品改动，先向用户确认清理还是传入 `--resume-dirty`）；
-3. 检查当前分支是否受保护、是否匹配项目配置中的非空 `allow_branches` 白名单。`--allow-main` 仅在用户明确要求时传入，只豁免内置主分支保护，不豁免白名单或自定义受保护分支；
-4. 运行参数以显式 CLI 为先，其次为项目配置：如 `max_stages`（内置默认 `3`，硬上限 `50`）、`timeout`、`max_duration`（整批总墙钟时长上限，如 `4h`/`90m`/`14400`，CLI 传 `0`/`none` 可覆盖关闭配置上限）、`max_tokens`（整批总 Token 预算上限，CLI 传 `0` 可覆盖关闭）、`mode`、`model`、`effort`。验收命令按 CLI > 阶段行内 > Roadmap 头部 > 项目配置解析；`--forbid-path` 仅追加禁区。
+3. 检查当前分支是否受保护、是否匹配项目配置中的非空 `allow_branches` 白名单。若检测到当前位于 `main`/`master` 且工作区干净，**优先提议执行 `git switch -c auto/<stage-id>` 切短命分支**（绝不主动诱导 `--allow-main`）；`--allow-main` 仅在用户明确要求时传入，只豁免内置主分支保护，不豁免白名单或自定义受保护分支；
+4. 运行参数以显式 CLI 为先，其次为项目配置：如 `max_stages`（内置默认 `3`，硬上限 `50`）、`timeout`、`max_duration`（整批总墙钟时长上限，如 `4h`/`90m`/`14400`，CLI 传 `0`/`none` 可覆盖关闭配置上限）、`max_tokens`（整批总 Token 预算上限，CLI 传 `0` 可覆盖关闭）、`mode`、`model`、`effort`。权限方面默认通过 `--inherit-host-permissions` 原子继承宿主持久化预设（仓库 `.roadmap-runner.json` 显式配置的 `mode` 优先级高于宿主继承）；仅当用户在会话中显式指定权限（如“用 auto 跑”、“用 turbo 跑”、“用 accept-edits 跑”）时，改传显式 `--mode` / `--dangerously-skip-permissions` 且不传 `--inherit-host-permissions`。验收命令按 CLI > 阶段行内 > `[PLAN]` 默认跳过 > Roadmap 头部 > 项目配置解析；`--forbid-path` 仅追加禁区。
 
 ### 第 2 步：启动外部 Python 编排引擎
 
-先用 `--dry-run` 核对下一阶段解析、附带体检提示与 Prompt 指针无误，再正式运行（若 `--dry-run` 报出 `[LINT-ERROR]` 或存在被静默忽略的待办行，必须先停下提醒用户按模式 A 修复，切勿盲跑）：
+先用 `--dry-run` 核对下一阶段解析、分支策略提示、附带体检提示与 Prompt 指针无误，再正式运行（若 `--dry-run` 报出 `[LINT-ERROR]` 或存在被静默忽略的待办行，必须先停下提醒用户按模式 A 修复，切勿盲跑）。**注意**：多阶段正式推进属于长耗时后台任务，主会话应以后台任务方式启动并等待通知，避免同步阻塞或误判卡死：
 
 ```powershell
-# 1. 干跑核验（同步附带 Roadmap 格式体检提示）
-python "<skill-root>\scripts\run_roadmap.py" --repo "<repo-abs-path>" --dry-run
+# 1. 干跑核验（与正式推进传完全一致的权限参数；同步附带分支策略、解析权限与 Roadmap 体检提示）
+python "<skill-root>\scripts\run_roadmap.py" --repo "<repo-abs-path>" --inherit-host-permissions --dry-run
 
-# 2. 正式推进（完整过程日志自动落盘至 %TEMP%\roadmap-runner-logs\，终端仅输出阶段摘要）
+# 2. 正式推进（默认原子继承宿主权限；完整过程日志落盘至 %TEMP%\roadmap-runner-logs\<repo-name>\，战报按仓库名隔离并增量刷新）
 python "<skill-root>\scripts\run_roadmap.py" `
   --repo "<repo-abs-path>" `
   --max-stages 4 `
-  --mode accept-edits `
-  --report-json "$env:TEMP\roadmap-runner-last-report.json"
+  --inherit-host-permissions `
+  --report-json "$env:TEMP\roadmap-runner-logs\<repo-name>\last-report.json"
 ```
 
-> 完整 `agy` stdout/stderr 日志由脚本自动写入系统临时目录（`%TEMP%\roadmap-runner-logs\<repo-name>\`），**绝不写入目标仓库**，也不得全量打印回主会话上下文。
+> 若用户明确要求特定权限模式（例如“用 auto 跑”、“用 turbo 跑”、“用 accept-edits 跑”），请去掉 `--inherit-host-permissions`，改为在干跑与正式命令中同步显式传入 `--mode <mode>`（以及按需 `--dangerously-skip-permissions`）。完整 `agy` stdout/stderr 日志由脚本自动写入系统临时目录（`%TEMP%\roadmap-runner-logs\<repo-name>\`），**绝不写入目标仓库**，也不得全量打印回主会话上下文。
 
 ### 第 3 步：输出精简汇总战报
 

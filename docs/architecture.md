@@ -4,7 +4,7 @@
 
 ## 1. 技术栈与双形态边界
 
-- **语言与标准库边界**：Python 3.10+ 纯标准库（核心引擎 `scripts/run_roadmap.py` 仅使用 `argparse`、`contextlib`、`ctypes`、`dataclasses`、`datetime`、`errno`、`fnmatch`、`json`、`os`、`pathlib`、`random`、`re`、`signal`、`subprocess`、`sys`、`tempfile`、`time`、`typing`、`uuid`）。
+- **语言与标准库边界**：Python 3.10+ 纯标准库（核心引擎 `scripts/run_roadmap.py` 仅使用 `argparse`、`contextlib`、`ctypes`、`dataclasses`、`datetime`、`errno`、`fnmatch`、`json`、`os`、`pathlib`、`random`、`re`、`signal`、`stat`、`subprocess`、`sys`、`tempfile`、`time`、`typing`、`uuid`）。
 - **测试边界**：Python 标准库 `unittest`（`python -m unittest discover -s tests -v`），通过依赖注入（`agy_executor` / `verify_executor` / `sleep_fn` / `jitter_fn`）实现零外网、零真实等待的确定性测试。
 - **外部工具依赖**：目标环境具备 `git` 与 `agy` CLI（支持通过 `--agy-bin` 替换可执行文件用于自定义环境或模拟测试）。
 - **双形态资产边界**：
@@ -44,15 +44,16 @@
 | 全局契约链接 | `全局契约：[...](path.md)` 或 `Architecture: [...](path.md)` | 若存在则定位该文件；未声明时回退探测 `docs/architecture.md`（英文关键字不区分大小写） |
 | 头部默认验收 | ``默认验证命令：`...` `` 或 ``Default Verify: `...` `` | 参与复验命令优先级解析（同时兼容 `Default Verify Command:`） |
 | 行内 Spec 链接 | `Spec：[...](path.md)` / `spec: [...](path.md)` | 仅注入当前阶段对应 Spec，严禁预读后续阶段 Spec |
-| 行内验收命令 | ``验收：`...` `` 或 ``Verify: `...` `` | 覆盖 Roadmap 头部与项目配置的默认验证命令 |
-| 阶段特殊标记 | `[PLAN]` / `[CHECKPOINT]` | `[PLAN]` 指示仅细化施工图；`[CHECKPOINT]` 在该阶段本地提交后返回 `checkpoint_paused` |
+| 行内验收命令 | ``验收：`...` `` 或 ``Verify: `...` `` | 覆盖 Roadmap 头部与项目配置的默认验证命令；支持 ``验收：`none` ``（不区分大小写）显式跳过门禁 4 |
+| 阶段特殊标记 | `[PLAN]` / `[CHECKPOINT]` | `[PLAN]` 指示仅细化施工图（无行内/CLI 验收时默认跳过门禁 4，且启动快照锁定 `initial_plan_flags` 防篡改）；`[CHECKPOINT]` 在该阶段本地提交后返回 `checkpoint_paused` |
 
 ### 3.2 `.roadmap-runner.json` 配置优先级
 
 - **运行参数**：显式 CLI 参数 > `.roadmap-runner.json` > 内置默认值（`roadmap=docs/Roadmap.md`、`max_stages=3`（硬上限 `50`）、`timeout=1200`、`max_duration=None`、`max_tokens=None`、`mode=accept-edits`；CLI 传 `--max-duration 0|none` 或 `--max-tokens 0` 可覆写关闭配置上限）。
-- **独立复验命令**：`--verify-cmd` > 阶段行内 `验收` > Roadmap 头部 `默认验证命令` > 配置 `default_verify_cmd`；传 `--verify-cmd none` 显式跳过。
+- **原子权限对与宿主继承**：`(mode, dangerously_skip_permissions)` 作为不可拆分整体解析，优先级：`CLI 显式权限（--mode / --dangerously-skip-permissions） > .roadmap-runner.json 显式 mode > --inherit-host-permissions 三层 Fail-Closed 宿主探测链（项目级 config/projects/<ANTIGRAVITY_PROJECT_ID>.json -> App 全局 config/config.json -> 纯 CLI antigravity-cli/settings.json，高层存在显式非空键即终止穿透且仅认精确白名单枚举） > 内置默认 ("accept-edits", False)`；结果写入战报 `resolved_permissions: {"mode", "dangerously_skip_permissions", "source"}`。
+- **独立复验命令**：`--verify-cmd` > 阶段行内 `验收` > `[PLAN]` 默认跳过 > Roadmap 头部 `默认验证命令` > 配置 `default_verify_cmd`；传 `--verify-cmd none` 或行内 ``验收：`none` `` 显式跳过。战报保持 `verify_status: "passed" | "skipped"`，并附可选字段 `verify_skip_reason`（`""` / `"cli_none"` / `"inline_none"` / `"plan_default"` / `"unconfigured"`）。头部或配置写 `none` 不触发全局跳过，由 `--lint` 发出 warning。
 - **禁改路径与敏感文件**：配置 `forbid_paths` 与 CLI `--forbid-path` 取并集；内置敏感文件正则（`.env*` 排除 `.env.example`/`.sample`/`.template`、私钥/证书、认证缓存）始终生效且不可关闭。
-- **分支保护与白名单**：`protected_branches` 按精确分支名拦截，`--allow-main` 仅豁免内置 `main` / `master`；配置非空 `allow_branches` 时采用区分大小写的 `fnmatch` 白名单，须至少命中一项且 `--allow-main` 无法绕过。
+- **分支保护与白名单**：`protected_branches` 与 `allow_branches` 统一使用区分大小写的 `fnmatch` 通配符匹配（如 `release/*`、`prod/*`）；`--allow-main` 仅豁免内置 `main` / `master`；配置非空 `allow_branches` 时须至少命中一项且 `--allow-main` 无法绕过。`--dry-run` 只读不拦截，并在战报 `branch_policy_warning` 与终端摘要中提前汇报。
 
 ## 4. 核心数据流与五道门禁
 
@@ -85,8 +86,9 @@ flowchart LR
 | `max_stages_reached` | `0` | 已达到本轮 `max_stages` 上限，正常收口 |
 | `max_duration_reached` | `0` | 阶段提交后累计耗时已达 `max_duration` 总时长上限，优雅收口 |
 | `max_tokens_reached` | `0` | 阶段提交后累计 Token 已达 `max_tokens` 预算上限，优雅收口 |
+| `running` | （进行中） | 仓外 `--report-json` 增量原子刷写的运行中快照状态（进程正常/异常退出前必更新为终态；仓内路径自动禁用增量刷写避免被 `git add -A` 误提交） |
 | `blocked_existing` | `2` | Roadmap 已存在未解除的 `- [!]` 阻塞项，拒绝继续推进 |
-| `blocked` | `2` | Worker 主动上报阻塞（如两轮止损或重大歧义），等待人工决策 |
+| `blocked` | `2` | Worker 主动上报阻塞（如两轮止损或重大歧义），等待人工决策；引擎只读核验并在 `roadmap_marked_blocked` 记录是否已正确标为 `- [!]` |
 | `failed` | `1` | 前置检查失败、配置无效、致命/超时异常或门禁校验未通过 |
 
 ## 5. 防并发、Git 安全与日志隔离约定

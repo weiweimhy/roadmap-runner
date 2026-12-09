@@ -5,8 +5,8 @@
 ## 一、定位、技术栈与现状边界
 
 - **技术栈与实测基线**：Python 3.10+ **纯标准库（零第三方依赖）**；实测基线为 `Python 3.14.6`、`git 2.54`、`agy` CLI（通过 `PATH` 或 `--agy-bin` 调用）。
-- **现状基线**：M1 + M2 全部完成，并已内聚 Roadmap 静态体检（`--lint`）与双模式 Skill 流程。M1 核心引擎、Schema 与模板已通过本机 `agy` CLI 真实 Schema 冒烟；M2 支持项目级 `.roadmap-runner.json`、全局规则配置指引与 `agent-skills` 白名单分发；Roadmap 解析同时兼容中英文关键字。标准库测试共 69 项（51 项引擎、配置与体检，18 项分发）。
-- **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。
+- **现状基线**：M1 + M2 + M3 全部完成，已内聚 Roadmap 静态体检（`--lint`）、双模式 Skill 流程、分支通配符保护、`[PLAN]`/行内 `none` 验收与基线锁定、宿主权限原子继承（`--inherit-host-permissions`）、实时进度与仓外安全增量战报及 `blocked` 只读核验。标准库测试共 89 项（71 项引擎、配置、体检、权限与可观测性，18 项分发）。
+- **发布边界**：工程阶段已收口，不等于已外部分发。源仓提交推送与各机部署是独立操作，进度见 [docs/Roadmap.md](docs/Roadmap.md)。**防漂移提醒**：本机 Antigravity 运行的是 `~/.agents/skills/roadmap-runner/` 独立拷贝副本而非本仓工作目录，改动 5 个运行时文件后须按 [维护与分发指南](docs/维护与分发.md) 同步源仓并更新本机部署副本，避免行为漂移。
 
 ## 二、命令与快速验证闭环
 
@@ -52,5 +52,7 @@
 | 了解架构契约、`agy` 实测封包与五道门禁细节 | [docs/architecture.md](docs/architecture.md) |
 | 维护项目级配置 | [M2-S1 施工图](docs/specs/M2-S1-repo-config.md) 与 [M2-S1 交接](docs/handoff/M2-S1-repo-config.md) |
 | 维护分发脚本、全局规则或多机部署指引 | [维护与分发指南](docs/维护与分发.md)、[M2-S2 施工图](docs/specs/M2-S2-distribution-and-rules.md) 与 [M2-S2 交接](docs/handoff/M2-S2-distribution-and-rules.md) |
+| 维护分支策略、`[PLAN]`/行内 `none` 与 Prompt 对齐 | [M3-S1 施工图](docs/specs/M3-S1-branch-plan-prompt-alignment.md) 与 [M3-S1 交接](docs/handoff/M3-S1-branch-plan-prompt-alignment.md) |
+| 维护宿主权限原子继承、增量战报与引擎内部拆分 | [M3-S2 施工图](docs/specs/M3-S2-host-permissions-and-observability.md) 与 [M3-S2 交接](docs/handoff/M3-S2-host-permissions-and-observability.md) |
 | 调整主会话触发流程或战报格式 | [SKILL.md](SKILL.md) |
 | 查阅 CLI 参数速查与快速开始 | [README.md](README.md) |

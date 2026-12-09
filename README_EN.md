@@ -112,7 +112,8 @@ Copy these 5 runtime files preserving their relative paths into your skills dire
 - **Verification safety & baseline lock**: Gate 4 executes the resolved verification command via the system shell—**never run blindly on untrusted repos**; always inspect `resolved_verify_cmd` with `--dry-run` first. Pending verify baselines are locked at startup to prevent worker tampering.
 - **Dirty-worktree resume**: If an interrupted run leaves partial changes, inspect `git status` / `git diff` and pass `--resume-dirty` to continue safely.
 - **Personal global rules guard**: The runner injects `ROADMAP_RUNNER_ACTIVE=1` and `--disable-slash-commands`. If your global `AGENTS.md` / `GEMINI.md` instructs agents to auto-commit or trigger cross-agent reviews, add a guard telling workers to skip those actions when `ROADMAP_RUNNER_ACTIVE=1`.
-- **Exit codes & logs**: `0` clean completion / `checkpoint_paused` / `max_stages_reached` / `max_duration_reached` / `max_tokens_reached`; `2` human blocker (`- [!]` or worker `blocked`); `1` preflight/config/auth/timeout/gate failure. Raw logs live in `%TEMP%/roadmap-runner-logs/<repo-name>/` (`$TMPDIR` on macOS/Linux) and locks in `<git-dir>/roadmap-runner.lock`.
+- **Permissions & live observability**: Standalone CLI defaults to `--mode accept-edits`; pass `--mode auto` or `--inherit-host-permissions` to atomically inherit Antigravity host permission presets (explicit `mode` in `.roadmap-runner.json` takes precedence and prevents Turbo leakage). Out-of-repo `--report-json` paths are atomically flushed per stage while stdout streams `[START]` / `[RETRY]` / `[VERIFY]` / `[DONE]` progress lines.
+- **Exit codes & logs**: `0` clean completion / `checkpoint_paused` / `max_stages_reached` / `max_duration_reached` / `max_tokens_reached`; `2` human blocker (`- [!]` or worker `blocked`, with read-only `roadmap_marked_blocked` verification); `1` preflight/config/auth/timeout/gate failure. Raw logs live in `%TEMP%/roadmap-runner-logs/<repo-name>/` (`$TMPDIR` on macOS/Linux) and locks in `<git-dir>/roadmap-runner.lock`.
 
 ---
 
@@ -120,7 +121,7 @@ Copy these 5 runtime files preserving their relative paths into your skills dire
 
 | Document / Path | Description |
 | :--- | :--- |
-| [Usage & Config Manual](docs/使用与配置手册.md) | **(ZH)** Full three-layer layout, `Roadmap.md` parsing syntax, all 19 CLI flags (including `--lint`, `--max-duration`, `--max-tokens`), `.roadmap-runner.json`, and troubleshooting |
+| [Usage & Config Manual](docs/使用与配置手册.md) | **(ZH)** Full three-layer layout, `Roadmap.md` parsing syntax, all 20 CLI flags (including `--lint`, `--inherit-host-permissions`, `--max-duration`, `--max-tokens`), `.roadmap-runner.json`, and troubleshooting |
 | [Motivation & Execution Flow](docs/设计动机与流程图.md) | **(ZH)** Pain-point comparison, when to use/not use, full Mermaid flowchart, and five-gate internals |
 | [Architecture Contract](docs/architecture.md) | **(ZH)** Architecture contract, `agy` CLI protocol, JSON Schema validation, and gate data flow |
 | [Project Roadmap](docs/Roadmap.md) | **(ZH)** Evolution milestones and stage specs/handoffs ([specs](docs/specs/) / [handoff](docs/handoff/)) |

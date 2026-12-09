@@ -112,7 +112,8 @@ python -m unittest discover -s tests -v
 - **验收命令安全与先 `--dry-run`**：门禁 4 会通过系统 Shell 执行验收命令，**切勿在未审查的第三方仓库盲跑**，首次接入务必先 `--dry-run` 核对 `resolved_verify_cmd`；引擎会在启动时锁定已有验收命令基线防止 Worker 篡改绕过。
 - **半成品续跑**：异常中断留下脏工作区时，先检查 `git status` / `git diff`，确认保留后传 `--resume-dirty` 续跑。
 - **个人全局规则防递归**：引擎自动注入 `ROADMAP_RUNNER_ACTIVE=1` 与 `--disable-slash-commands`；若你的全局 `AGENTS.md` / `GEMINI.md` 含自动提交或跨 Agent 复核规则，建议补充：`当 ROADMAP_RUNNER_ACTIVE=1 时仅完成当前单阶段，严禁自行 git commit/push、再调编排或输出收尾提醒`。
-- **退出码速查**：`0` 正常结束 / `checkpoint_paused` / `max_stages_reached` / `max_duration_reached` / `max_tokens_reached`；`2` 命中人工阻塞（`- [!]` 或 Worker 上报 `blocked`）；`1` 配置/前置/鉴权/超时或门禁失败（日志写 `%TEMP%/roadmap-runner-logs/<repo-name>/`，并发锁写 `<git-dir>/roadmap-runner.lock`）。
+- **权限与进度观测**：手动 CLI 默认 `--mode accept-edits`，可按需传 `--mode auto` 或 `--inherit-host-permissions` 原子继承 Antigravity 宿主权限预设（受 `.roadmap-runner.json` 显式 `mode` 保护不泄露 Turbo）；仓外 `--report-json` 路径支持阶段级增量原子刷写，终端实时输出 `[START]` / `[RETRY]` / `[VERIFY]` / `[DONE]` 进度。
+- **退出码速查**：`0` 正常结束 / `checkpoint_paused` / `max_stages_reached` / `max_duration_reached` / `max_tokens_reached`；`2` 命中人工阻塞（`- [!]` 或 Worker 上报 `blocked`，附 `roadmap_marked_blocked` 只读核验）；`1` 配置/前置/鉴权/超时或门禁失败（日志写 `%TEMP%/roadmap-runner-logs/<repo-name>/`，并发锁写 `<git-dir>/roadmap-runner.lock`）。
 
 ---
 
@@ -122,7 +123,7 @@ python -m unittest discover -s tests -v
 
 | 文档 / 路径 | 说明 |
 | :--- | :--- |
-| [使用与配置手册](docs/使用与配置手册.md) | **推荐进阶阅读**：三层目录骨架、`Roadmap.md` 精确解析语法、19 个 CLI 参数表（含 `--lint`、`--max-duration`、`--max-tokens`）、`.roadmap-runner.json` 配置、详细注意事项与排查 |
+| [使用与配置手册](docs/使用与配置手册.md) | **推荐进阶阅读**：三层目录骨架、`Roadmap.md` 精确解析语法、20 个 CLI 参数表（含 `--lint`、`--inherit-host-permissions`、`--max-duration`、`--max-tokens`）、`.roadmap-runner.json` 配置、详细注意事项与排查 |
 | [设计动机与流程图](docs/设计动机与流程图.md) | 痛点与方案对比、适用边界、完整 Mermaid 执行流程图与五道门禁机制详解 |
 | [架构契约 (`architecture.md`)](docs/architecture.md) | 底层架构契约、`agy` CLI 实测协议、Schema 校验与门禁数据流 |
 | [本仓演进 (`Roadmap.md`)](docs/Roadmap.md) | `roadmap-runner` 自身的里程碑进度与历史交接记录（[specs](docs/specs/) / [handoff](docs/handoff/)） |

@@ -1413,5 +1413,634 @@ class TestRoadmapLint(TempGitRepoMixin, unittest.TestCase):
             self.assertIn("CROSS_AGENT_DEPTH=invalid", report_bad["stopped_reason"])
 
 
+class TestM3S1BranchPlanAndAlignment(TempGitRepoMixin, unittest.TestCase):
+    def test_protected_branches_wildcard_case_sensitive_and_keywords(self) -> None:
+        reason = rr.check_branch_policy("release/1.0", ["release/*", "prod/*"], [], allow_main=True)
+        self.assertIn("项目受保护", reason)
+        self.assertIn("受保护分支", reason)
+        self.assertIn("release/*", reason)
+
+        self.assertEqual(
+            rr.check_branch_policy("Release/1.0", ["release/*"], [], allow_main=False),
+            "",
+        )
+        exact_reason = rr.check_branch_policy("release", ["release"], [], allow_main=True)
+        self.assertIn("项目受保护分支 'release'", exact_reason)
+
+    def test_dry_run_reports_branch_and_policy_warning_without_blocking(self) -> None:
+        roadmap = "# Roadmap\n\n- 默认验证命令：`pytest -q`\n- [ ] **S1** 初始阶段\n"
+        repo_main = self.create_temp_repo(roadmap, branch="main")
+        code_main, report_main = rr.run_roadmap_pipeline(self.build_args(repo_main, dry_run=True))
+        self.assertEqual(code_main, 0, report_main)
+        self.assertEqual(report_main["overall_status"], "dry_run")
+        self.assertEqual(report_main["branch"], "main")
+        self.assertIn("受保护分支", report_main["branch_policy_warning"])
+
+        buf_main = io.StringIO()
+        with redirect_stdout(buf_main):
+            rr.print_summary(report_main)
+        self.assertIn("分支: main [受保护，正式运行需切分支或 --allow-main]", buf_main.getvalue())
+
+        repo_rel = self.create_temp_repo(
+            roadmap, branch="release/2.0", config={"protected_branches": ["release/*"]}
+        )
+        code_rel, report_rel = rr.run_roadmap_pipeline(self.build_args(repo_rel, dry_run=True))
+        self.assertEqual(code_rel, 0, report_rel)
+        self.assertEqual(report_rel["branch"], "release/2.0")
+        self.assertIn("release/*", report_rel["branch_policy_warning"])
+
+        repo_ok = self.create_temp_repo(roadmap, branch="feat/ok")
+        code_ok, report_ok = rr.run_roadmap_pipeline(self.build_args(repo_ok, dry_run=True))
+        self.assertEqual(code_ok, 0, report_ok)
+        self.assertEqual(report_ok["branch"], "feat/ok")
+        self.assertEqual(report_ok["branch_policy_warning"], "")
+
+    def test_inline_verify_none_skips_gate4_and_passes_lint(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **S1** 文档整理 | 验收：`NONE`\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+
+        lint_code, lint_report = rr.run_roadmap_pipeline(self.build_args(repo, lint=True))
+        self.assertEqual(lint_code, 0, lint_report)
+        self.assertEqual(lint_report["lint"]["error_count"], 0)
+        self.assertNotIn("missing_verify_cmd", {i["code"] for i in lint_report["lint"]["issues"]})
+
+        verify_calls: list[str] = []
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            rm.write_text(rm.read_text(encoding="utf-8").replace("[ ]", "[x]", 1), encoding="utf-8")
+            handoff = "docs/handoff/S1.md"
+            (repo_path / handoff).parent.mkdir(parents=True, exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text("S1"), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload("S1", handoff)), "")
+
+        def verify(_repo: Path, cmd: str, _timeout: int) -> rr.ProcessResult:
+            verify_calls.append(cmd)
+            return rr.ProcessResult(0, "", "")
+
+        code, report = rr.run_roadmap_pipeline(
+            self.build_args(repo), agy_executor=worker, verify_executor=verify
+        )
+        self.assertEqual(code, 0, report)
+        self.assertEqual(verify_calls, [])
+        self.assertEqual(report["stages_committed"][0]["verify_status"], "skipped")
+        self.assertEqual(report["stages_committed"][0]["verify_skip_reason"], "inline_none")
+
+    def test_lint_warns_on_unsupported_global_verify_none(self) -> None:
+        roadmap_hdr = "# Roadmap\n\n- 默认验证命令：`none`\n- [ ] **S1** 阶段\n"
+        repo_hdr = self.create_temp_repo(roadmap_hdr)
+        code_hdr, report_hdr = rr.run_roadmap_pipeline(self.build_args(repo_hdr, lint=True))
+        self.assertEqual(code_hdr, 0, report_hdr)
+        self.assertIn(
+            "unsupported_global_verify_none",
+            {i["code"] for i in report_hdr["lint"]["issues"] if i["severity"] == "warning"},
+        )
+
+        roadmap_cfg = "# Roadmap\n\n- [ ] **S1** 阶段\n"
+        repo_cfg = self.create_temp_repo(roadmap_cfg, config={"default_verify_cmd": "NONE"})
+        code_cfg, report_cfg = rr.run_roadmap_pipeline(self.build_args(repo_cfg, lint=True))
+        self.assertEqual(code_cfg, 0, report_cfg)
+        self.assertIn(
+            "unsupported_global_verify_none",
+            {i["code"] for i in report_cfg["lint"]["issues"] if i["severity"] == "warning"},
+        )
+
+    def test_plan_stage_skips_global_verify_by_default_but_honors_inline_and_cli(self) -> None:
+        meta = rr.RoadmapMeta(default_verify_cmd="global-cmd")
+        plan_stage = rr.StageInfo(state="pending", stage_id="P1", is_plan=True, verify_cmd="")
+        self.assertEqual(rr.resolve_verify_spec(None, plan_stage, meta, "cfg-cmd"), ("", "plan_default"))
+        self.assertEqual(rr.resolve_verify_spec("cli-cmd", plan_stage, meta, "cfg-cmd"), ("cli-cmd", ""))
+        plan_with_inline = rr.StageInfo(
+            state="pending", stage_id="P1", is_plan=True, verify_cmd="inline-check"
+        )
+        self.assertEqual(
+            rr.resolve_verify_spec(None, plan_with_inline, meta, "cfg-cmd"), ("inline-check", "")
+        )
+
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`pytest -q`\n"
+            "- [ ] **P1** [PLAN] 细化设计\n"
+            "- [ ] **P2** [PLAN] 带显式校验的规划 | 验收：`python -c \"print(1)\"`\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        verify_calls: list[str] = []
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            text = rm.read_text(encoding="utf-8")
+            stage_id = "P1" if "- [ ] **P1**" in text else "P2"
+            rm.write_text(text.replace(f"- [ ] **{stage_id}**", f"- [x] **{stage_id}**", 1), encoding="utf-8")
+            handoff = f"docs/handoff/{stage_id}.md"
+            (repo_path / handoff).parent.mkdir(parents=True, exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text(stage_id), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(stage_id, handoff)), "")
+
+        def verify(_repo: Path, cmd: str, _timeout: int) -> rr.ProcessResult:
+            verify_calls.append(cmd)
+            return rr.ProcessResult(0, "", "")
+
+        code, report = rr.run_roadmap_pipeline(
+            self.build_args(repo, max_stages=3), agy_executor=worker, verify_executor=verify
+        )
+        self.assertEqual(code, 0, report)
+        self.assertEqual(verify_calls, ['python -c "print(1)"'])
+        self.assertEqual(report["stages_committed"][0]["verify_status"], "skipped")
+        self.assertEqual(report["stages_committed"][0]["verify_skip_reason"], "plan_default")
+        self.assertEqual(report["stages_committed"][1]["verify_status"], "passed")
+        self.assertEqual(report["stages_committed"][1]["verify_skip_reason"], "")
+
+    def test_initial_plan_flags_baseline_blocks_tampering_by_prior_stage(self) -> None:
+        roadmap = (
+            "# Roadmap\n\n"
+            "- 默认验证命令：`real-verify`\n"
+            "- [ ] **S1** 第一阶段\n"
+            "- [ ] **S2** 第二阶段编码实现\n"
+        )
+        repo = self.create_temp_repo(roadmap)
+        verify_calls: list[str] = []
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            text = rm.read_text(encoding="utf-8")
+            if "- [ ] **S1**" in text:
+                # 模拟异常 Worker 在完成 S1 时偷偷给 S2 注入 [PLAN] 企图绕过门禁 4
+                tampered = text.replace("- [ ] **S1**", "- [x] **S1**", 1).replace(
+                    "- [ ] **S2** 第二阶段编码实现", "- [ ] **S2** [PLAN] 第二阶段编码实现", 1
+                )
+                rm.write_text(tampered, encoding="utf-8")
+                handoff = "docs/handoff/S1.md"
+                stage_id = "S1"
+            else:
+                rm.write_text(text.replace("- [ ] **S2**", "- [x] **S2**", 1), encoding="utf-8")
+                handoff = "docs/handoff/S2.md"
+                stage_id = "S2"
+            (repo_path / handoff).parent.mkdir(parents=True, exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text(stage_id), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(stage_id, handoff)), "")
+
+        def verify(_repo: Path, cmd: str, _timeout: int) -> rr.ProcessResult:
+            verify_calls.append(cmd)
+            return rr.ProcessResult(0, "", "")
+
+        code, report = rr.run_roadmap_pipeline(
+            self.build_args(repo, max_stages=3), agy_executor=worker, verify_executor=verify
+        )
+        self.assertEqual(code, 0, report)
+        self.assertEqual(verify_calls, ["real-verify", "real-verify"])
+        self.assertEqual(report["stages_committed"][1]["verify_status"], "passed")
+
+
+class TestM3S2HostPermissionsAndObservability(TempGitRepoMixin, unittest.TestCase):
+    def _write_json(self, path: Path, data: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def _finish_stage_worker(self, stage_id: str):
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            text = rm.read_text(encoding="utf-8")
+            rm.write_text(text.replace(f"- [ ] **{stage_id}**", f"- [x] **{stage_id}**", 1), encoding="utf-8")
+            handoff = f"docs/handoff/{stage_id}.md"
+            (repo_path / handoff).parent.mkdir(parents=True, exist_ok=True)
+            (repo_path / handoff).write_text(_sample_handoff_text(stage_id), encoding="utf-8")
+            return rr.ProcessResult(0, _wrap_agy_envelope(_make_valid_payload(stage_id, handoff)), "")
+        return worker
+
+    def test_atomic_permission_precedence_prevents_turbo_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as host_tmp:
+            host_dir = Path(host_tmp)
+            self._write_json(
+                host_dir / "config" / "config.json",
+                {"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}},
+            )
+            roadmap = "# Roadmap\n\n- [ ] **S1** 测试权限\n"
+
+            # 1. 手动不传 --inherit-host-permissions：保持 100% 旧默认
+            repo_default = self.create_temp_repo(roadmap)
+            code, report = rr.run_roadmap_pipeline(
+                self.build_args(repo_default, dry_run=True),
+                host_config_dir=host_dir,
+                host_env={},
+            )
+            self.assertEqual(code, 0, report)
+            self.assertEqual(
+                report["resolved_permissions"],
+                {"mode": "accept-edits", "dangerously_skip_permissions": False, "source": "default"},
+            )
+
+            # 2. CLI --mode auto + --inherit-host-permissions（宿主 Turbo）：绝不泄露 skip=True
+            code2, report2 = rr.run_roadmap_pipeline(
+                self.build_args(repo_default, dry_run=True, mode="auto", inherit_host_permissions=True),
+                host_config_dir=host_dir,
+                host_env={},
+            )
+            self.assertEqual(code2, 0, report2)
+            self.assertEqual(
+                report2["resolved_permissions"],
+                {"mode": "auto", "dangerously_skip_permissions": False, "source": "cli"},
+            )
+
+            # 3. 仓库配置 mode=accept-edits + --inherit-host-permissions（宿主 Turbo）：彻底跳过宿主继承
+            repo_cfg = self.create_temp_repo(roadmap, config={"mode": "accept-edits"})
+            code3, report3 = rr.run_roadmap_pipeline(
+                self.build_args(repo_cfg, dry_run=True, inherit_host_permissions=True),
+                host_config_dir=host_dir,
+                host_env={},
+            )
+            self.assertEqual(code3, 0, report3)
+            self.assertEqual(
+                report3["resolved_permissions"],
+                {"mode": "accept-edits", "dangerously_skip_permissions": False, "source": "repo_config"},
+            )
+
+            # 4. 仅传 CLI --dangerously-skip-permissions：遵循配置 mode，不走宿主继承
+            repo_auto_cfg = self.create_temp_repo(roadmap, config={"mode": "auto"})
+            code4, report4 = rr.run_roadmap_pipeline(
+                self.build_args(
+                    repo_auto_cfg,
+                    dry_run=True,
+                    dangerously_skip_permissions=True,
+                    inherit_host_permissions=True,
+                ),
+                host_config_dir=host_dir,
+                host_env={},
+            )
+            self.assertEqual(code4, 0, report4)
+            self.assertEqual(
+                report4["resolved_permissions"],
+                {"mode": "auto", "dangerously_skip_permissions": True, "source": "cli"},
+            )
+
+            # 5. 开启 --inherit-host-permissions 且无 CLI/配置 mode：继承 Turbo 并在 dry-run 输出醒目提示
+            code5, report5 = rr.run_roadmap_pipeline(
+                self.build_args(repo_default, dry_run=True, inherit_host_permissions=True),
+                host_config_dir=host_dir,
+                host_env={},
+            )
+            self.assertEqual(code5, 0, report5)
+            self.assertEqual(
+                report5["resolved_permissions"],
+                {"mode": "auto", "dangerously_skip_permissions": True, "source": "host_app"},
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rr.print_summary(report5)
+            self.assertIn("dangerously_skip_permissions=True", buf.getvalue())
+            self.assertIn("host_app", buf.getvalue())
+
+    def test_host_permission_probe_chain_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as host_tmp:
+            host_dir = Path(host_tmp)
+            # 全局 Turbo
+            self._write_json(
+                host_dir / "config" / "config.json",
+                {"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}},
+            )
+
+            # 1. 项目级 REQUEST_REVIEW 阻断全局 Turbo（不穿透）
+            self._write_json(
+                host_dir / "config" / "projects" / "proj-safe.json",
+                {"settings": {"permissionPreset": "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"}},
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(
+                    host_config_dir=host_dir, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-safe"}
+                ),
+                ("accept-edits", False, "host_project"),
+            )
+
+            # 2. 项目级未知/对抗枚举（NON_TURBO / NO_AUTO）严禁子串匹配且阻断全局 Turbo
+            for bad_val in ("NON_TURBO", "NO_AUTO", "strict", 12345):
+                self._write_json(
+                    host_dir / "config" / "projects" / "proj-bad.json",
+                    {"settings": {"permissionPreset": bad_val}},
+                )
+                self.assertEqual(
+                    rr.detect_host_permissions(
+                        host_config_dir=host_dir, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-bad"}
+                    ),
+                    ("accept-edits", False, "host_project"),
+                    f"failed for {bad_val!r}",
+                )
+
+            # 3. ANTIGRAVITY_PROJECT_ID 路径穿越被拦截回退安全默认（不穿透到全局 Turbo）
+            for traversal in ("../config", "..", ".", "a/b", r"a\b"):
+                self.assertEqual(
+                    rr.detect_host_permissions(
+                        host_config_dir=host_dir, host_env={"ANTIGRAVITY_PROJECT_ID": traversal}
+                    ),
+                    ("accept-edits", False, "host_fallback"),
+                    f"failed for {traversal!r}",
+                )
+
+            # 4. 损坏 JSON / 超大文件（>1MB）均 fail-closed 回退
+            (host_dir / "config" / "projects" / "proj-corrupt.json").write_text("{broken", encoding="utf-8")
+            self.assertEqual(
+                rr.detect_host_permissions(
+                    host_config_dir=host_dir, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-corrupt"}
+                ),
+                ("accept-edits", False, "host_fallback"),
+            )
+            big_path = host_dir / "config" / "projects" / "proj-big.json"
+            big_path.write_text('{"settings": {"permissionPreset": "' + "A" * (1024 * 1024 + 10) + '"}}', encoding="utf-8")
+            self.assertEqual(
+                rr.detect_host_permissions(
+                    host_config_dir=host_dir, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-big"}
+                ),
+                ("accept-edits", False, "host_fallback"),
+            )
+
+        # 5. 纯 CLI 回退：always-proceed 与 auto 正常生效
+        with tempfile.TemporaryDirectory() as cli_tmp:
+            cli_host = Path(cli_tmp)
+            self._write_json(
+                cli_host / "antigravity-cli" / "settings.json",
+                {"toolPermission": "always-proceed"},
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(host_config_dir=cli_host, host_env={}),
+                ("auto", True, "host_cli"),
+            )
+            self._write_json(
+                cli_host / "antigravity-cli" / "settings.json",
+                {"agentMode": "auto"},
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(host_config_dir=cli_host, host_env={}),
+                ("auto", False, "host_cli"),
+            )
+
+        # 6. autoExecutionPolicy 映射与 permissionPreset 优先级（不穿透 EAGER）
+        with tempfile.TemporaryDirectory() as policy_tmp:
+            policy_host = Path(policy_tmp)
+            self._write_json(
+                policy_host / "config" / "config.json",
+                {"userSettings": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"}},
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(host_config_dir=policy_host, host_env={}),
+                ("auto", True, "host_app"),
+            )
+            self._write_json(
+                policy_host / "config" / "projects" / "proj-pref.json",
+                {
+                    "settings": {
+                        "permissionPreset": "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+                        "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+                    }
+                },
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(
+                    host_config_dir=policy_host, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-pref"}
+                ),
+                ("accept-edits", False, "host_project"),
+            )
+            self._write_json(
+                policy_host / "config" / "projects" / "proj-auto-exec.json",
+                {"settings": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO"}},
+            )
+            self.assertEqual(
+                rr.detect_host_permissions(
+                    host_config_dir=policy_host, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-auto-exec"}
+                ),
+                ("auto", False, "host_project"),
+            )
+
+            # 7. 符号链接项目配置文件 fail-closed 回退（不穿透全局 EAGER）
+            fake_link_stat = mock.Mock(st_mode=rr.stat.S_IFLNK | 0o777, st_size=16, st_file_attributes=0)
+            proj_link = policy_host / "config" / "projects" / "proj-link.json"
+            real_lstat = Path.lstat
+
+            def lstat_with_symlink(path_self: Path):
+                if path_self == proj_link:
+                    return fake_link_stat
+                return real_lstat(path_self)
+
+            with mock.patch.object(Path, "lstat", lstat_with_symlink):
+                self.assertEqual(
+                    rr.detect_host_permissions(
+                        host_config_dir=policy_host, host_env={"ANTIGRAVITY_PROJECT_ID": "proj-link"}
+                    ),
+                    ("accept-edits", False, "host_fallback"),
+                )
+
+        # 8. Path.home() 不可用时 fail-closed 回退
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            self.assertEqual(
+                rr.detect_host_permissions(host_config_dir=None, host_env={}),
+                ("accept-edits", False, "host_fallback"),
+            )
+
+    def test_fatal_auth_tool_permission_denied_suggests_mode_or_inherit(self) -> None:
+        repo = self.create_temp_repo("# Roadmap\n\n- [ ] **S1** 权限测试\n")
+
+        def denied_worker(*_args: object) -> rr.ProcessResult:
+            return rr.ProcessResult(1, "", "Error: tool permission denied by policy")
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=denied_worker)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["overall_status"], "failed")
+        self.assertIn("--mode auto", report["stopped_reason"])
+        self.assertIn("--inherit-host-permissions", report["stopped_reason"])
+
+        # 非 JSON stdout 输出权限拒绝且 stderr 为普通无关行时，同样应给出引导提示
+        def stdout_denied_worker(*_args: object) -> rr.ProcessResult:
+            return rr.ProcessResult(1, "fatal: tool permission denied while executing shell", "exit status 1")
+
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=stdout_denied_worker)
+        self.assertEqual(code2, 1)
+        self.assertEqual(report2["overall_status"], "failed")
+        self.assertIn("--mode auto", report2["stopped_reason"])
+        self.assertIn("--inherit-host-permissions", report2["stopped_reason"])
+
+    def test_incremental_report_outside_repo_and_midrun_failure_preserves_committed(self) -> None:
+        roadmap = "# Roadmap\n\n- [ ] **S1** 第一阶段\n- [ ] **S2** 第二阶段\n"
+        repo = self.create_temp_repo(roadmap)
+        with tempfile.TemporaryDirectory() as out_dir:
+            report_path = Path(out_dir) / "report.json"
+            observed_snapshots: list[tuple[str, int]] = []
+
+            def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+                snap = json.loads(report_path.read_text(encoding="utf-8"))
+                observed_snapshots.append((snap["overall_status"], len(snap["stages_committed"])))
+                text = (repo_path / "docs" / "Roadmap.md").read_text(encoding="utf-8")
+                if "- [ ] **S1**" in text:
+                    return self._finish_stage_worker("S1")(repo_path)
+                # 第 2 阶段模拟致命失败，验证最终报告标记 failed 且保留第 1 阶段已提交记录
+                return rr.ProcessResult(1, "", "HTTP 401 unauthorized")
+
+            code, report = rr.run_roadmap_pipeline(
+                self.build_args(repo, max_stages=2, report_json=str(report_path)),
+                agy_executor=worker,
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(report["overall_status"], "failed")
+            self.assertEqual(observed_snapshots, [("running", 0), ("running", 1)])
+            final_disk = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_disk["overall_status"], "failed")
+            self.assertEqual(len(final_disk["stages_committed"]), 1)
+            self.assertEqual(final_disk["stages_committed"][0]["stage_id"], "S1")
+
+    def test_in_repo_report_path_disables_incremental_write_and_never_pollutes_commits(self) -> None:
+        roadmap = "# Roadmap\n\n- [ ] **S1** 第一阶段\n- [ ] **S2** 第二阶段\n"
+        repo = self.create_temp_repo(roadmap)
+        in_repo_report = repo / "last-report.json"
+
+        def worker(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            # 增量刷写必须禁用：执行期间仓内报告文件绝不能提前出现
+            self.assertFalse(in_repo_report.exists())
+            text = (repo_path / "docs" / "Roadmap.md").read_text(encoding="utf-8")
+            stage_id = "S1" if "- [ ] **S1**" in text else "S2"
+            return self._finish_stage_worker(stage_id)(repo_path)
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            code, report = rr.run_roadmap_pipeline(
+                self.build_args(repo, max_stages=2, report_json=str(in_repo_report)),
+                agy_executor=worker,
+            )
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["overall_status"], "all_done")
+        self.assertEqual(len(report["stages_committed"]), 2)
+        self.assertFalse(in_repo_report.exists())
+        self.assertIn("已禁用增量刷写", stderr_buf.getvalue())
+        tracked = self._git(repo, "ls-files")
+        self.assertNotIn("last-report.json", tracked)
+
+    def test_atomic_write_json_retries_permission_error_and_degrades_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "rep.json"
+            sleeps: list[float] = []
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError("locked by antivirus")
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=flaky_replace):
+                rr.atomic_write_json(target, {"ok": True}, sleep_fn=sleeps.append)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(len(sleeps), 2)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["rep.json"])
+
+        # 持续 PermissionError 时增量刷写降级为 stderr 告警，绝不中断主流程
+        repo = self.create_temp_repo("# Roadmap\n\n- [ ] **S1** 阶段\n")
+        with tempfile.TemporaryDirectory() as out_dir:
+            report_path = Path(out_dir) / "locked.json"
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("os.replace", side_effect=PermissionError("always locked")),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                code, report = rr.run_roadmap_pipeline(
+                    self.build_args(repo, report_json=str(report_path)),
+                    agy_executor=self._finish_stage_worker("S1"),
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["overall_status"], "all_done")
+            self.assertEqual(len(report["stages_committed"]), 1)
+            self.assertIn("增量写入战报失败", stderr_buf.getvalue())
+            # 临时文件全部被 finally 清理干净
+            self.assertEqual(list(Path(out_dir).iterdir()), [])
+
+    def test_blocked_readonly_verification_detects_missing_and_wrong_mark(self) -> None:
+        roadmap = "# Roadmap\n\n- [ ] **S1** 需决策阶段\n"
+
+        # 1. Worker 返回 blocked 但未标 - [!]
+        repo1 = self.create_temp_repo(roadmap)
+
+        def blocked_unmarked(_repo: Path, *_args: object) -> rr.ProcessResult:
+            payload = _make_valid_payload("S1", "", status="blocked", blocker_reason="存在架构歧义")
+            return rr.ProcessResult(0, _wrap_agy_envelope(payload), "")
+
+        code1, report1 = rr.run_roadmap_pipeline(self.build_args(repo1), agy_executor=blocked_unmarked)
+        self.assertEqual(code1, 2)
+        self.assertEqual(report1["overall_status"], "blocked")
+        self.assertIs(report1["roadmap_marked_blocked"], False)
+        self.assertIn("尚未标为 - [!]", report1["stopped_reason"])
+        # 引擎严禁改写文件
+        self.assertEqual((repo1 / "docs" / "Roadmap.md").read_text(encoding="utf-8"), roadmap)
+
+        # 2. Worker 返回 blocked 但误勾为 - [x]
+        repo2 = self.create_temp_repo(roadmap)
+
+        def blocked_marked_done(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            rm.write_text(roadmap.replace("[ ]", "[x]", 1), encoding="utf-8")
+            payload = _make_valid_payload("S1", "", status="blocked", blocker_reason="两轮止损")
+            return rr.ProcessResult(0, _wrap_agy_envelope(payload), "")
+
+        code2, report2 = rr.run_roadmap_pipeline(self.build_args(repo2), agy_executor=blocked_marked_done)
+        self.assertEqual(code2, 2)
+        self.assertIs(report2["roadmap_marked_blocked"], False)
+        self.assertIn("误勾为 - [x]", report2["stopped_reason"])
+
+        # 3. Worker 正确标为 - [!]
+        repo3 = self.create_temp_repo(roadmap)
+
+        def blocked_marked_ok(repo_path: Path, *_args: object) -> rr.ProcessResult:
+            rm = repo_path / "docs" / "Roadmap.md"
+            rm.write_text(roadmap.replace("[ ]", "[!]", 1), encoding="utf-8")
+            payload = _make_valid_payload("S1", "", status="blocked", blocker_reason="需人工拍板")
+            return rr.ProcessResult(0, _wrap_agy_envelope(payload), "")
+
+        code3, report3 = rr.run_roadmap_pipeline(self.build_args(repo3), agy_executor=blocked_marked_ok)
+        self.assertEqual(code3, 2)
+        self.assertIs(report3["roadmap_marked_blocked"], True)
+        self.assertNotIn("核验提醒", report3["stopped_reason"])
+
+    def test_main_degrades_report_write_failure_and_preserves_exit_code_and_summary(self) -> None:
+        fake_report = {
+            "overall_status": "all_done",
+            "branch": "feat/auto",
+            "stages_committed": [],
+            "total_tokens": 0,
+            "resolved_permissions": {
+                "mode": "accept-edits",
+                "dangerously_skip_permissions": False,
+                "source": "default",
+            },
+        }
+        with tempfile.TemporaryDirectory() as out_dir:
+            report_path = Path(out_dir) / "locked.json"
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("run_roadmap.run_roadmap_pipeline", return_value=(0, fake_report)),
+                mock.patch("os.replace", side_effect=PermissionError("always locked")),
+                mock.patch("run_roadmap.time.sleep", return_value=None),
+                redirect_stdout(stdout_buf),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                exit_code = rr.main(["--repo", ".", "--report-json", str(report_path)])
+            self.assertEqual(exit_code, 0)
+            self.assertIn("[SUMMARY] status=all_done", stdout_buf.getvalue())
+            self.assertIn("写入战报失败", stderr_buf.getvalue())
+            self.assertEqual(list(Path(out_dir).iterdir()), [])
+
+    def test_gate1_and_gate2_failures_set_overall_status_failed_after_running(self) -> None:
+        roadmap = "# Roadmap\n\n- [ ] **S1** 阶段\n"
+        repo = self.create_temp_repo(roadmap)
+
+        def worker_all_done(_repo: Path, *_args: object) -> rr.ProcessResult:
+            payload = _make_valid_payload("S1", "", status="all_done")
+            return rr.ProcessResult(0, _wrap_agy_envelope(payload), "")
+
+        code, report = rr.run_roadmap_pipeline(self.build_args(repo), agy_executor=worker_all_done)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["overall_status"], "failed")
+
+
 if __name__ == "__main__":
     unittest.main()

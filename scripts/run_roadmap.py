@@ -14,6 +14,7 @@ import os
 import random
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -76,6 +77,26 @@ TRANSIENT_HINTS = (
     "econnreset",
     "network error",
 )
+
+TOOL_PERMISSION_DENIED_HINTS = (
+    "permission denied",
+    "tool permission denied",
+    "denied by policy",
+)
+
+HOST_CONFIG_MAX_BYTES = 1024 * 1024
+HOST_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+HOST_TURBO_VALUES = frozenset({
+    "AGENT_PERMISSION_PRESET_TURBO",
+    "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+    "always-proceed",
+})
+HOST_AUTO_VALUES = frozenset({
+    "AGENT_PERMISSION_PRESET_AUTO",
+    "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO",
+    "auto",
+})
+REPORT_REPLACE_MAX_ATTEMPTS = 5
 
 FATAL_AUTH_HINTS = (
     "401",
@@ -799,9 +820,10 @@ def lint_roadmap_text(
                     is_plan=is_plan,
                     is_checkpoint=is_checkpoint,
                 )
-                resolved_verify = resolve_verify_cmd(cli_verify_cmd, stage_probe, meta, config_verify_cmd)
-                explicit_skip = (cli_verify_cmd or "").strip().lower() == "none"
-                if not resolved_verify and not is_plan and not explicit_skip:
+                resolved_verify, verify_skip_reason = resolve_verify_spec(
+                    cli_verify_cmd, stage_probe, meta, config_verify_cmd
+                )
+                if not resolved_verify and verify_skip_reason == "unconfigured":
                     issues.append(
                         LintIssue(
                             severity="warning",
@@ -894,6 +916,19 @@ def lint_roadmap_text(
                         snippet=line,
                     )
                 )
+            elif dv_match.group(1).strip().lower() == "none":
+                issues.append(
+                    LintIssue(
+                        severity="warning",
+                        code="unsupported_global_verify_none",
+                        line=lineno,
+                        message=(
+                            "头部默认验证命令不支持通过 `none` 全局跳过（将被当作普通命令执行）；"
+                            "若需跳过请按阶段写行内 验收：`none`、标记 `[PLAN]` 或通过 CLI `--verify-cmd none`"
+                        ),
+                        snippet=line,
+                    )
+                )
 
         if ARCH_LABEL_RE.search(raw_line):
             has_explicit_arch = True
@@ -931,6 +966,19 @@ def lint_roadmap_text(
                             snippet=line,
                         )
                     )
+
+    if config_verify_cmd.strip().lower() == "none":
+        issues.append(
+            LintIssue(
+                severity="warning",
+                code="unsupported_global_verify_none",
+                line=0,
+                message=(
+                    "项目配置 `default_verify_cmd` 不支持通过 `\"none\"` 全局跳过（将被当作普通命令执行）；"
+                    "若需跳过请按阶段写行内 验收：`none`、标记 `[PLAN]` 或通过 CLI `--verify-cmd none`"
+                ),
+            )
+        )
 
     if not has_explicit_arch and not (repo / "docs" / "architecture.md").is_file():
         issues.append(
@@ -986,6 +1034,11 @@ def is_stage_checked_done(roadmap_path: Path, stage_id: str) -> bool:
         re.MULTILINE,
     )
     return bool(pattern.search(text))
+
+
+def is_stage_marked_blocked(roadmap_path: Path, stage_id: str) -> bool:
+    text = strip_fenced_code_blocks(roadmap_path.read_text(encoding="utf-8"))
+    return any(match.group("id").strip() == stage_id for match in STAGE_BLOCKED_RE.finditer(text))
 
 
 def find_latest_handoff(repo: Path) -> str:
@@ -1486,8 +1539,11 @@ def check_branch_policy(
 ) -> str:
     if branch == "HEAD":
         return "当前处于游离 HEAD（detached HEAD）状态，请先切换到具体分支后再运行。"
-    if branch in protected_branches:
-        return f"当前位于项目受保护分支 '{branch}'，禁止自动提交。"
+    for pat in protected_branches:
+        if fnmatch.fnmatchcase(branch, pat):
+            if pat == branch:
+                return f"当前位于项目受保护分支 '{branch}'，禁止自动提交。"
+            return f"当前位于项目受保护分支 '{branch}'（命中规则 '{pat}'），禁止自动提交。"
     if branch in PROTECTED_BRANCHES and not allow_main:
         return f"当前位于受保护分支 '{branch}'，请切换分支或显式传入 --allow-main。"
     if allow_branches and not any(fnmatch.fnmatchcase(branch, pat) for pat in allow_branches):
@@ -1495,13 +1551,787 @@ def check_branch_policy(
     return ""
 
 
+def resolve_verify_spec(
+    cli_verify_cmd: str | None,
+    stage: StageInfo,
+    meta: RoadmapMeta,
+    config_default_verify_cmd: str = "",
+) -> tuple[str, str]:
+    """解析独立复验命令与跳过原因（verify_cmd, skip_reason）。"""
+    if cli_verify_cmd is not None:
+        cleaned = cli_verify_cmd.strip()
+        if cleaned.lower() == "none":
+            return "", "cli_none"
+        return (cleaned, "") if cleaned else ("", "unconfigured")
+    inline_cmd = stage.verify_cmd.strip()
+    if inline_cmd:
+        if inline_cmd.lower() == "none":
+            return "", "inline_none"
+        return inline_cmd, ""
+    if stage.is_plan:
+        return "", "plan_default"
+    header_cmd = meta.default_verify_cmd.strip()
+    if header_cmd:
+        return header_cmd, ""
+    cfg_cmd = config_default_verify_cmd.strip()
+    if cfg_cmd:
+        return cfg_cmd, ""
+    return "", "unconfigured"
+
+
 def resolve_verify_cmd(
     cli_verify_cmd: str | None, stage: StageInfo, meta: RoadmapMeta, config_default_verify_cmd: str = ""
 ) -> str:
-    if cli_verify_cmd is not None:
-        cleaned = cli_verify_cmd.strip()
-        return "" if cleaned.lower() == "none" else cleaned
-    return stage.verify_cmd or meta.default_verify_cmd or config_default_verify_cmd
+    return resolve_verify_spec(cli_verify_cmd, stage, meta, config_default_verify_cmd)[0]
+
+
+def _map_host_permission_value(val: Any) -> tuple[str, bool]:
+    """将宿主权限枚举精确白名单映射为原子 (mode, dangerously_skip_permissions) 对。"""
+    if not isinstance(val, str):
+        return "accept-edits", False
+    normalized = val.strip()
+    if normalized in HOST_TURBO_VALUES:
+        return "auto", True
+    if normalized in HOST_AUTO_VALUES:
+        return "auto", False
+    return "accept-edits", False
+
+
+def _read_safe_host_json(
+    path: Path, *, expected_parent: Path | None = None
+) -> tuple[str, dict[str, Any] | None]:
+    """安全只读解析宿主 JSON 配置；返回 ('missing'|'invalid'|'ok', data)，绝不泄露原文或异常细节。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+
+    is_reparse = bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+    if stat.S_ISLNK(info.st_mode) or is_reparse or not stat.S_ISREG(info.st_mode):
+        return "invalid", None
+    if info.st_size > HOST_CONFIG_MAX_BYTES:
+        return "invalid", None
+    if expected_parent is not None:
+        try:
+            if not path.resolve().is_relative_to(expected_parent.resolve()):
+                return "invalid", None
+        except OSError:
+            return "invalid", None
+    try:
+        raw = path.read_bytes()
+        if len(raw) > HOST_CONFIG_MAX_BYTES:
+            return "invalid", None
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return "invalid", None
+    if not isinstance(parsed, dict):
+        return "invalid", None
+    return "ok", parsed
+
+
+def _extract_explicit_nonempty_key(
+    mapping: Any, keys: tuple[str, ...]
+) -> tuple[bool, Any]:
+    """按优先级查找第一个显式且非空的目标键；找到即表示该层配置生效并终止穿透。"""
+    if not isinstance(mapping, dict):
+        return False, None
+    for key in keys:
+        if key in mapping:
+            val = mapping[key]
+            if val is None:
+                continue
+            if isinstance(val, str) and not val.strip():
+                continue
+            return True, val
+    return False, None
+
+
+def detect_host_permissions(
+    *,
+    host_config_dir: Path | None = None,
+    host_env: Mapping[str, str] | None = None,
+) -> tuple[str, bool, str]:
+    """按三层 Fail-Closed 探测链读取宿主 Antigravity 权限预设，返回 (mode, skip, source)。"""
+    if host_config_dir is not None:
+        base_dir = host_config_dir
+    else:
+        try:
+            base_dir = Path.home() / ".gemini"
+        except RuntimeError:
+            return "accept-edits", False, "host_fallback"
+    env_map = host_env if host_env is not None else os.environ
+
+    # 1. 项目级覆盖：config/projects/<ANTIGRAVITY_PROJECT_ID>.json -> settings
+    raw_project_id = env_map.get("ANTIGRAVITY_PROJECT_ID", "")
+    project_id = str(raw_project_id).strip() if raw_project_id is not None else ""
+    if project_id:
+        if not HOST_PROJECT_ID_RE.fullmatch(project_id) or project_id in (".", ".."):
+            return "accept-edits", False, "host_fallback"
+        projects_dir = base_dir / "config" / "projects"
+        project_file = projects_dir / f"{project_id}.json"
+        status, data = _read_safe_host_json(project_file, expected_parent=projects_dir)
+        if status == "invalid":
+            return "accept-edits", False, "host_fallback"
+        if status == "ok" and data is not None:
+            found, val = _extract_explicit_nonempty_key(
+                data.get("settings"), ("permissionPreset", "autoExecutionPolicy")
+            )
+            if found:
+                mode, skip = _map_host_permission_value(val)
+                return mode, skip, "host_project"
+
+    # 2. App 全局预设：config/config.json -> userSettings
+    app_file = base_dir / "config" / "config.json"
+    status, data = _read_safe_host_json(app_file)
+    if status == "invalid":
+        return "accept-edits", False, "host_fallback"
+    if status == "ok" and data is not None:
+        found, val = _extract_explicit_nonempty_key(
+            data.get("userSettings"), ("permissionPreset", "autoExecutionPolicy")
+        )
+        if found:
+            mode, skip = _map_host_permission_value(val)
+            return mode, skip, "host_app"
+
+    # 3. 纯 CLI 回退：antigravity-cli/settings.json -> toolPermission / agentMode
+    cli_file = base_dir / "antigravity-cli" / "settings.json"
+    status, data = _read_safe_host_json(cli_file)
+    if status == "invalid":
+        return "accept-edits", False, "host_fallback"
+    if status == "ok" and data is not None:
+        found, val = _extract_explicit_nonempty_key(data, ("toolPermission", "agentMode"))
+        if found:
+            mode, skip = _map_host_permission_value(val)
+            return mode, skip, "host_cli"
+
+    return "accept-edits", False, "host_fallback"
+
+
+def resolve_permissions(
+    cli_mode: str | None,
+    cli_skip: bool,
+    inherit_host: bool,
+    config: dict[str, Any],
+    *,
+    host_config_dir: Path | None = None,
+    host_env: Mapping[str, str] | None = None,
+) -> tuple[str, bool, str]:
+    """以不可拆分的原子权限对解析 (mode, dangerously_skip_permissions, source)。"""
+    if cli_mode is not None or cli_skip:
+        resolved_mode = cli_mode if cli_mode is not None else config.get("mode", RUNTIME_DEFAULTS["mode"])
+        return resolved_mode, bool(cli_skip), "cli"
+    if "mode" in config:
+        return config["mode"], False, "repo_config"
+    if inherit_host:
+        return detect_host_permissions(host_config_dir=host_config_dir, host_env=host_env)
+    return RUNTIME_DEFAULTS["mode"], False, "default"
+
+
+def _is_report_path_inside_repo(report_path: Path, repo: Path, git_dir: Path | None) -> bool:
+    """判断战报路径是否位于目标仓库工作区内（位于 git_dir 内视为仓外元数据区）。"""
+    resolved_report = report_path.resolve()
+    resolved_repo = repo.resolve()
+    if git_dir is not None:
+        try:
+            if resolved_report.is_relative_to(git_dir.resolve()):
+                return False
+        except OSError:
+            pass
+    try:
+        return resolved_report.is_relative_to(resolved_repo)
+    except OSError:
+        return False
+
+
+def atomic_write_json(
+    path: Path,
+    data: dict[str, Any],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_replace_attempts: int = REPORT_REPLACE_MAX_ATTEMPTS,
+) -> None:
+    """在目标同目录创建临时文件并原子替换，Windows 下遇 PermissionError 做短退避重试。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        for attempt in range(max(1, max_replace_attempts)):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except PermissionError:
+                if attempt + 1 >= max(1, max_replace_attempts):
+                    raise
+                sleep_fn(0.05 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _write_report_json_safe(
+    path: Path,
+    report: dict[str, Any],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    label: str = "写入战报",
+) -> bool:
+    try:
+        atomic_write_json(path, report, sleep_fn=sleep_fn)
+        return True
+    except OSError as exc:
+        print(
+            f"[WARN] {label}失败（已降级，不影响主流程）：{exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+
+class _IncrementalReportWriter:
+    """管理 --report-json 的安全增量原子刷写（仓内路径自动禁用，刷写失败降级告警）。"""
+
+    def __init__(
+        self,
+        raw_path: str | None,
+        repo: Path,
+        git_dir: Path | None,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.path: Path | None = Path(raw_path) if raw_path else None
+        self.sleep_fn = sleep_fn
+        self.enabled = False
+        if self.path is not None:
+            if _is_report_path_inside_repo(self.path, repo, git_dir):
+                print(
+                    f"[WARN] --report-json 位于目标仓库内（{self.path}），"
+                    "已禁用增量刷写以避免污染工作区或被 git add -A 误提交；建议改放系统临时目录。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                self.enabled = True
+
+    def flush(self, report: dict[str, Any]) -> None:
+        if not self.enabled or self.path is None:
+            return
+        _write_report_json_safe(
+            self.path, report, sleep_fn=self.sleep_fn, label="增量写入战报"
+        )
+
+
+def _reconcile_dirty_roadmap(
+    repo: Path, roadmap_path: Path, roadmap_rel: str, meta: RoadmapMeta
+) -> tuple[str, str]:
+    if meta.next_stage.state != "blocked_existing":
+        snapshot = run_git(repo, ["show", f"HEAD:{roadmap_rel}"])
+        if snapshot.returncode == 0:
+            head_meta = parse_roadmap_text(repo, roadmap_path, snapshot.stdout)
+            pending = head_meta.next_stage
+            if pending.state == "pending" and is_stage_checked_done(roadmap_path, pending.stage_id):
+                meta.next_stage = pending
+                meta.default_verify_cmd = head_meta.default_verify_cmd
+                return f"{pending.stage_id} 已提前勾选但尚未提交，须先修复并通过验证。", snapshot.stdout
+        elif snapshot.returncode == 124:
+            raise RuntimeError("读取 HEAD Roadmap 超时")
+    return "", ""
+
+
+def _run_dry_run(
+    *,
+    args: argparse.Namespace,
+    repo: Path,
+    roadmap_path: Path,
+    roadmap_rel: str,
+    prompt_template_path: Path,
+    handoff_template_path: Path,
+    branch: str,
+    protected_branches: list[str],
+    allow_branches: list[str],
+    config_verify: str,
+    initial_changed: list[str],
+    report: dict[str, Any],
+    pipeline_started: float,
+    clock_fn: Callable[[], float],
+) -> tuple[int, dict[str, Any]]:
+    report["branch_policy_warning"] = check_branch_policy(
+        branch, protected_branches, allow_branches, bool(getattr(args, "allow_main", False))
+    )
+    try:
+        roadmap_text = roadmap_path.read_text(encoding="utf-8")
+        meta = parse_roadmap_text(repo, roadmap_path, roadmap_text)
+        lint_result = lint_roadmap_text(
+            repo,
+            roadmap_path,
+            roadmap_text,
+            config_verify_cmd=config_verify,
+            cli_verify_cmd=getattr(args, "verify_cmd", None),
+        )
+        resume_reason, _ = (
+            _reconcile_dirty_roadmap(repo, roadmap_path, roadmap_rel, meta)
+            if initial_changed
+            else ("", "")
+        )
+    except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+        report["overall_status"] = "failed"
+        report["stopped_reason"] = str(exc)
+        return 1, report
+
+    report["lint"] = lint_result
+    stage = meta.next_stage
+    if stage.state == "blocked_existing":
+        report["overall_status"] = "blocked_existing"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = f"Roadmap 存在未解除的阻塞阶段：{stage.line}"
+        return 2, report
+    if stage.state == "all_done":
+        report["overall_status"] = "all_done"
+        report["stopped_reason"] = "Roadmap 中所有可执行阶段均已完成。"
+        return 0, report
+
+    retry_notice = (
+        build_dirty_resume_notice(resume_reason or "工作区存在历史半成品（--resume-dirty）", initial_changed)
+        if initial_changed
+        else ""
+    )
+    prompt = render_stage_prompt(
+        prompt_template_path,
+        stage=stage,
+        roadmap_rel=roadmap_rel,
+        architecture_rel=meta.architecture_path,
+        prev_handoff_rel=find_latest_handoff(repo),
+        handoff_template_path=handoff_template_path,
+        recent_commits=get_recent_commits(repo),
+        retry_notice=retry_notice,
+    )
+    verify_cmd, verify_skip_reason = resolve_verify_spec(
+        getattr(args, "verify_cmd", None), stage, meta, config_verify
+    )
+    report["overall_status"] = "dry_run"
+    report["next_stage"] = dataclasses.asdict(stage)
+    report["resolved_verify_cmd"] = verify_cmd
+    report["verify_skip_reason"] = "" if verify_cmd else verify_skip_reason
+    report["resolved_limits"] = {
+        "max_stages": args.max_stages,
+        "max_duration": args.max_duration,
+        "max_tokens": args.max_tokens,
+    }
+    report["rendered_prompt"] = prompt
+    report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
+    return 0, report
+
+
+def _check_stage_artifacts(
+    *,
+    repo: Path,
+    roadmap_path: Path,
+    roadmap_rel: str,
+    stage_id: str,
+    payload_handoff_doc: str,
+    changed_files: list[str],
+    other_pending_before: set[str],
+) -> tuple[str, str]:
+    ok, handoff = validate_handoff_file(repo, payload_handoff_doc)
+    if not ok:
+        return "", handoff
+    if handoff not in changed_files:
+        return "", f"交接文档不属于本阶段变更：{handoff}"
+    if not roadmap_path.is_file():
+        return "", f"{roadmap_rel} 中 {stage_id} 尚未勾选为 - [x]"
+    try:
+        if not is_stage_checked_done(roadmap_path, stage_id):
+            return "", f"{roadmap_rel} 中 {stage_id} 尚未勾选为 - [x]"
+        for other_id in sorted(other_pending_before):
+            if is_stage_checked_done(roadmap_path, other_id):
+                return "", f"越界勾选阶段：{other_id}"
+    except (OSError, UnicodeDecodeError) as exc:
+        return "", f"无法读取 {roadmap_rel}：{exc}"
+    return handoff, ""
+
+
+def _invoke_stage_worker(
+    *,
+    args: argparse.Namespace,
+    repo: Path,
+    stage: StageInfo,
+    meta: RoadmapMeta,
+    roadmap_rel: str,
+    prev_handoff: str,
+    recent_commits: str,
+    prompt_template_path: Path,
+    handoff_template_path: Path,
+    schema_path: Path,
+    log_dir: Path,
+    repair_notice: str,
+    verify_repair_used: bool,
+    transient_retries_used: int,
+    report: dict[str, Any],
+    agy_executor: Callable[[Path, list[str], str, int, dict[str, str]], ProcessResult],
+    sleep_fn: Callable[[float], None],
+    jitter: Callable[[], float],
+) -> tuple[dict[str, Any] | None, dict[str, Any], int, bool, str, int | None]:
+    """执行单轮 Worker 及瞬态重试循环。
+
+    返回 (payload, cli_meta, transient_retries_used, verify_repair_used, repair_notice, halt_code)。
+    halt_code 为 None 且 payload 为 None 表示触发 JSON 校验定点修复继续外层循环。
+    """
+    prompt = render_stage_prompt(
+        prompt_template_path,
+        stage=stage,
+        roadmap_rel=roadmap_rel,
+        architecture_rel=meta.architecture_path,
+        prev_handoff_rel=prev_handoff,
+        handoff_template_path=handoff_template_path,
+        recent_commits=recent_commits,
+        retry_notice=repair_notice,
+    )
+    cmd = build_agy_command(
+        agy_bin=args.agy_bin,
+        schema_path=schema_path,
+        timeout_sec=args.timeout,
+        mode=args.mode,
+        model=args.model,
+        effort=args.effort,
+        dangerously_skip_permissions=bool(getattr(args, "dangerously_skip_permissions", False)),
+    )
+    env = os.environ.copy()
+    env["ROADMAP_RUNNER_ACTIVE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    cli_meta: dict[str, Any] = {}
+    last_error = ""
+
+    for transient_try in range(len(TRANSIENT_BACKOFF_SECONDS) + 1):
+        if transient_try > 0:
+            dirty_now = get_changed_files(repo)
+            retry_notice = (
+                build_dirty_resume_notice(last_error, dirty_now)
+                if dirty_now
+                else f"> 【瞬态重试提醒】上一轮因「{last_error}」中断，请重新完成本阶段任务。"
+            )
+            prompt = render_stage_prompt(
+                prompt_template_path,
+                stage=stage,
+                roadmap_rel=roadmap_rel,
+                architecture_rel=meta.architecture_path,
+                prev_handoff_rel=prev_handoff,
+                handoff_template_path=handoff_template_path,
+                recent_commits=recent_commits,
+                retry_notice="\n".join(filter(None, (repair_notice, retry_notice))),
+            )
+
+        attempt_tag = f"repair-try{transient_try + 1}" if verify_repair_used else f"try{transient_try + 1}"
+        proc = agy_executor(repo, cmd, prompt, args.timeout, env)
+        log_path = write_attempt_log(log_dir, stage.stage_id, attempt_tag, cmd, proc)
+        report["log_files"].append(str(log_path))
+
+        parsed_payload, parsed_meta, parse_err = extract_stage_result(proc.stdout)
+        cli_meta = parsed_meta
+        usage = cli_meta.get("usage", {})
+        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+            report["total_tokens"] += usage["total_tokens"]
+
+        if proc.returncode == 0 and parsed_payload is not None and not proc.timed_out:
+            return parsed_payload, cli_meta, transient_retries_used, verify_repair_used, repair_notice, None
+
+        stderr_tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else ""
+        cli_error = str(cli_meta.get("cli_error", "")).strip()
+        if proc.returncode != 0:
+            err_summary = cli_error or stderr_tail or parse_err or f"退出码 {proc.returncode}"
+        else:
+            err_summary = parse_err or cli_error or stderr_tail or f"退出码 {proc.returncode}"
+        last_error = err_summary
+        failure_kind = classify_failure(proc, cli_error, args.timeout)
+
+        if failure_kind == "transient" and transient_retries_used < len(TRANSIENT_BACKOFF_SECONDS):
+            wait_seconds = TRANSIENT_BACKOFF_SECONDS[transient_retries_used] + jitter()
+            transient_retries_used += 1
+            print(
+                f"[RETRY] [{stage.stage_id}] 命中瞬态网络/限流故障（{err_summary}），"
+                f"{wait_seconds:.1f}s 后进行第 {transient_retries_used}/{len(TRANSIENT_BACKOFF_SECONDS)} 次重试...",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(wait_seconds)
+            continue
+
+        if failure_kind == "timeout":
+            report["overall_status"] = "failed"
+            report["stopped_stage_id"] = stage.stage_id
+            report["stopped_reason"] = (
+                f"阶段 {stage.stage_id} 超时（>{args.timeout}s），已终止且不自动重试。"
+                f"请评估阶段粒度是否过大。日志：{log_path}"
+            )
+            return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, 1
+
+        if failure_kind == "fatal_auth":
+            report["overall_status"] = "failed"
+            report["stopped_stage_id"] = stage.stage_id
+            perm_text = f"{proc.stderr}\n{cli_error}\n{err_summary}".lower()
+            if proc.returncode and _try_parse_json_object(proc.stdout) is None:
+                perm_text += "\n" + proc.stdout[-1200:].lower()
+            perm_hint = (
+                " 若为非交互工具权限不足，可显式传入 `--mode auto` 或 `--inherit-host-permissions`。"
+                if any(hint in perm_text for hint in TOOL_PERMISSION_DENIED_HINTS)
+                else ""
+            )
+            report["stopped_reason"] = (
+                f"阶段 {stage.stage_id} 命中认证/配额/权限拒绝错误（0 重试硬停机）：{err_summary}。日志：{log_path}{perm_hint}"
+            )
+            return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, 1
+
+        cli_is_error = str(cli_meta.get("cli_status", "")).upper() == "ERROR"
+        if not verify_repair_used and proc.returncode == 0 and parsed_payload is None and not cli_is_error:
+            verify_repair_used = True
+            repair_notice = build_verify_retry_notice(
+                "JSON Schema 结构校验",
+                1,
+                f"{parse_err}\n请严格按 stage_result.schema.json 返回有效 JSON。",
+            )
+            print(
+                f"[RETRY] [{stage.stage_id}] JSON Schema 结构校验失败，注入报错进行唯一一次定点修复重试...",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, None
+
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = (
+            f"阶段 {stage.stage_id} 执行失败（{failure_kind}）：{err_summary}。日志：{log_path}"
+        )
+        return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, 1
+
+    report["overall_status"] = "failed"
+    report["stopped_stage_id"] = stage.stage_id
+    report["stopped_reason"] = f"阶段 {stage.stage_id} 执行失败：{last_error}"
+    return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, 1
+
+
+def _run_commit_gates_and_commit(
+    *,
+    args: argparse.Namespace,
+    repo: Path,
+    roadmap_path: Path,
+    roadmap_rel: str,
+    stage: StageInfo,
+    stage_start_head: str,
+    initial_branch: str,
+    protected_branches: list[str],
+    allow_branches: list[str],
+    other_pending_before: set[str],
+    verify_cmd: str,
+    verify_skip_reason: str,
+    payload: dict[str, Any],
+    cli_meta: dict[str, Any],
+    log_dir: Path,
+    verify_repair_used: bool,
+    report: dict[str, Any],
+    verify_executor: Callable[[Path, str, int], ProcessResult],
+) -> tuple[str, str, bool, str, int | None]:
+    """执行门禁 1–5 并在通过后完成本地提交。
+
+    返回 (outcome, handoff_info, verify_repair_used, repair_notice, halt_code)。
+    outcome 为 'committed' | 'retry' | 'halt'。
+    """
+    # ===== 提交前门禁 1：状态与阶段一致性门禁 =====
+    if get_head_commit(repo) != stage_start_head:
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = "Worker 移动了阶段起始 HEAD，禁止提交。"
+        return "halt", "", verify_repair_used, "", 1
+    if payload["status"] == "all_done":
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = f"外层已分配待办阶段 {stage.stage_id}，Worker 不得越权宣告 all_done。"
+        return "halt", "", verify_repair_used, "", 1
+
+    if payload["status"] == "blocked":
+        marked_blocked = False
+        marked_done = False
+        if roadmap_path.is_file():
+            try:
+                marked_blocked = is_stage_marked_blocked(roadmap_path, stage.stage_id)
+                marked_done = is_stage_checked_done(roadmap_path, stage.stage_id)
+            except (OSError, UnicodeDecodeError):
+                marked_blocked = False
+                marked_done = False
+        report["overall_status"] = "blocked"
+        report["stopped_stage_id"] = stage.stage_id
+        report["roadmap_marked_blocked"] = marked_blocked
+        base_reason = (
+            payload["blocker_reason"].strip()
+            or payload["summary"].strip()
+            or "Worker 上报 blocked 但未填写 blocker_reason"
+        )
+        if not marked_blocked:
+            if marked_done:
+                base_reason += (
+                    f"（核验提醒：{roadmap_rel} 中阶段 {stage.stage_id} 被误勾为 - [x] 且未标为 - [!]，请人工核查修正）"
+                )
+            else:
+                base_reason += (
+                    f"（核验提醒：{roadmap_rel} 中阶段 {stage.stage_id} 尚未标为 - [!]，请人工核查）"
+                )
+        report["stopped_reason"] = base_reason
+        return "halt", "", verify_repair_used, "", 2
+
+    if payload["blocker_reason"].strip():
+        report["overall_status"] = "blocked"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = (
+            f"Worker 返回 status=done 但 blocker_reason 非空：{payload['blocker_reason']}"
+        )
+        return "halt", "", verify_repair_used, "", 2
+
+    if payload["stage_id"].strip() != stage.stage_id:
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = (
+            f"阶段编号不匹配：期望 {stage.stage_id}，Worker 返回 {payload['stage_id']!r}"
+        )
+        return "halt", "", verify_repair_used, "", 1
+
+    # ===== 提交前门禁 2：变更非空与安全红线门禁 =====
+    changed_files = get_changed_files(repo)
+    policy_error = changed_files_error(changed_files, getattr(args, "forbid_path", None) or [])
+    if policy_error:
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = policy_error
+        return "halt", "", verify_repair_used, "", 1
+
+    # ===== 提交前门禁 3：产物完整性与不越界勾选 =====
+    handoff_info, gate_msg = _check_stage_artifacts(
+        repo=repo,
+        roadmap_path=roadmap_path,
+        roadmap_rel=roadmap_rel,
+        stage_id=stage.stage_id,
+        payload_handoff_doc=payload["handoff_doc"],
+        changed_files=changed_files,
+        other_pending_before=other_pending_before,
+    )
+    if gate_msg:
+        if not verify_repair_used:
+            verify_repair_used = True
+            repair_notice = build_verify_retry_notice("产物完整性门禁", 1, gate_msg)
+            print(
+                f"[RETRY] [{stage.stage_id}] 产物完整性门禁未通过（{gate_msg}），注入报错进行唯一一次定点修复重试...",
+                file=sys.stderr,
+                flush=True,
+            )
+            return "retry", "", verify_repair_used, repair_notice, None
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = f"产物完整性门禁连续失败：{gate_msg}"
+        return "halt", "", verify_repair_used, "", 1
+
+    # ===== 提交前门禁 4：独立验证命令门禁 =====
+    verify_passed = True if verify_cmd else None
+    if verify_cmd:
+        print(f"[VERIFY] {stage.stage_id} -> {verify_cmd}", flush=True)
+        verify_proc = verify_executor(repo, verify_cmd, min(args.timeout, 600))
+        verify_log = write_attempt_log(
+            log_dir,
+            stage.stage_id,
+            "verify-repair" if verify_repair_used else "verify",
+            [verify_cmd],
+            verify_proc,
+        )
+        report["log_files"].append(str(verify_log))
+        if verify_proc.returncode != 0 or verify_proc.timed_out:
+            verify_passed = False
+            combined_out = f"{verify_proc.stdout}\n{verify_proc.stderr}".strip()
+            if not verify_repair_used:
+                verify_repair_used = True
+                repair_notice = build_verify_retry_notice(
+                    verify_cmd, verify_proc.returncode, combined_out
+                )
+                print(
+                    f"[RETRY] [{stage.stage_id}] 独立复验失败（退出码 {verify_proc.returncode}），"
+                    "注入错误输出进行唯一一次定点修复重试...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return "retry", "", verify_repair_used, repair_notice, None
+            report["overall_status"] = "failed"
+            report["stopped_stage_id"] = stage.stage_id
+            report["stopped_reason"] = (
+                f"独立验证命令 `{verify_cmd}` 连续 2 轮失败（退出码 {verify_proc.returncode}），"
+                f"触发两轮止损停机且不提交。日志：{verify_log}"
+            )
+            return "halt", "", verify_repair_used, "", 1
+
+    # ===== 提交前门禁 5：分支保护与本地提交 =====
+    cur_branch = get_current_branch(repo)
+    reason = check_branch_policy(
+        cur_branch, protected_branches, allow_branches, bool(getattr(args, "allow_main", False))
+    )
+    if not reason and cur_branch != initial_branch:
+        reason = f"分支已从启动分支 '{initial_branch}' 切换为 '{cur_branch}'，禁止提交。"
+    if not reason and get_head_commit(repo) != stage_start_head:
+        reason = "阶段起始 HEAD 已改变，禁止提交。"
+    final_changed: list[str] = []
+    if not reason:
+        final_changed = get_changed_files(repo)
+        reason = changed_files_error(final_changed, getattr(args, "forbid_path", None) or [])
+        if not reason:
+            handoff_info, reason = _check_stage_artifacts(
+                repo=repo,
+                roadmap_path=roadmap_path,
+                roadmap_rel=roadmap_rel,
+                stage_id=stage.stage_id,
+                payload_handoff_doc=payload["handoff_doc"],
+                changed_files=final_changed,
+                other_pending_before=other_pending_before,
+            )
+    if reason:
+        report["overall_status"] = "failed"
+        report["stopped_stage_id"] = stage.stage_id
+        report["stopped_reason"] = f"提交前门禁：{reason}"
+        return "halt", "", verify_repair_used, "", 1
+
+    short_hash, final_title = commit_stage_changes(
+        repo,
+        payload["commit_message"],
+        stage.stage_id,
+        handoff_info,
+    )
+    stage_record = {
+        "stage_id": stage.stage_id,
+        "commit_hash": short_hash,
+        "commit_message": final_title,
+        "handoff_doc": handoff_info,
+        "summary": payload["summary"],
+        "verify_cmd": verify_cmd,
+        "verify_passed": verify_passed,
+        "verify_status": "passed" if verify_passed else "skipped",
+        "verify_skip_reason": "" if verify_cmd else verify_skip_reason,
+        "changed_count": len(final_changed),
+        "conversation_id": cli_meta.get("conversation_id", ""),
+    }
+    report["stages_committed"].append(stage_record)
+    print(
+        f"[DONE] {stage.stage_id} -> {short_hash} | {final_title} | handoff: {handoff_info}",
+        flush=True,
+    )
+    return "committed", handoff_info, verify_repair_used, "", None
 
 
 def run_roadmap_pipeline(
@@ -1512,6 +2342,8 @@ def run_roadmap_pipeline(
     sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[], float] | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    host_config_dir: Path | None = None,
+    host_env: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     repo = Path(args.repo).resolve()
     schema_path = Path(args.schema).resolve()
@@ -1555,6 +2387,10 @@ def run_roadmap_pipeline(
         report["stopped_reason"] = f"目标仓库目录不存在：{repo}"
         return 1, report
 
+    raw_cli_mode = getattr(args, "mode", None)
+    raw_cli_skip = bool(getattr(args, "dangerously_skip_permissions", False))
+    inherit_host = bool(getattr(args, "inherit_host_permissions", False))
+
     try:
         toplevel = get_git_toplevel(repo)
         if repo != toplevel:
@@ -1564,6 +2400,23 @@ def run_roadmap_pipeline(
     except (RuntimeError, ValueError) as exc:
         report["stopped_reason"] = str(exc)
         return 1, report
+
+    resolved_mode, resolved_skip, perm_source = resolve_permissions(
+        raw_cli_mode,
+        raw_cli_skip,
+        inherit_host,
+        config,
+        host_config_dir=host_config_dir,
+        host_env=host_env,
+    )
+    args.mode = resolved_mode
+    args.dangerously_skip_permissions = resolved_skip
+    report["resolved_permissions"] = {
+        "mode": resolved_mode,
+        "dangerously_skip_permissions": resolved_skip,
+        "source": perm_source,
+    }
+
     protected_branches = config.get("protected_branches", [])
     allow_branches = config.get("allow_branches", [])
     config_verify = config.get("default_verify_cmd", "")
@@ -1583,7 +2436,7 @@ def run_roadmap_pipeline(
             f"--max-stages 必须在 1 到 {MAX_STAGES_HARD_LIMIT} 之间，当前为 {args.max_stages}"
         )
         return 1, report
-    for raw_forbid in args.forbid_path or []:
+    for raw_forbid in getattr(args, "forbid_path", None) or []:
         if normalize_forbid_path(raw_forbid) is None:
             report["stopped_reason"] = f"--forbid-path 必须为仓库内有效相对路径：{raw_forbid}"
             return 1, report
@@ -1599,7 +2452,7 @@ def run_roadmap_pipeline(
                 repo,
                 roadmap_path,
                 config_verify_cmd=config_verify,
-                cli_verify_cmd=args.verify_cmd,
+                cli_verify_cmd=getattr(args, "verify_cmd", None),
             )
         except (RuntimeError, OSError, UnicodeDecodeError) as exc:
             report["stopped_reason"] = str(exc)
@@ -1633,9 +2486,12 @@ def run_roadmap_pipeline(
     branch = get_current_branch(repo)
     initial_branch = branch
     report["branch"] = branch
+    dry_run = bool(getattr(args, "dry_run", False))
+    allow_main = bool(getattr(args, "allow_main", False))
+    resume_dirty = bool(getattr(args, "resume_dirty", False))
 
-    if not args.dry_run:
-        reason = check_branch_policy(branch, protected_branches, allow_branches, args.allow_main)
+    if not dry_run:
+        reason = check_branch_policy(branch, protected_branches, allow_branches, allow_main)
         if reason:
             report["stopped_reason"] = reason
             return 1, report
@@ -1645,85 +2501,37 @@ def run_roadmap_pipeline(
     except RuntimeError as exc:
         report["stopped_reason"] = str(exc)
         return 1, report
-    if initial_changed and not args.dry_run and not args.resume_dirty:
+    if initial_changed and not dry_run and not resume_dirty:
         report["stopped_reason"] = (
             f"启动前工作区不干净（检测到 {len(initial_changed)} 个未提交文件：{', '.join(initial_changed[:5])}）。"
             "请先人工清理/提交，或显式传入 --resume-dirty 续跑半成品。"
         )
         return 1, report
 
-    def reconcile_dirty(meta: RoadmapMeta) -> tuple[str, str]:
-        if meta.next_stage.state != "blocked_existing":
-            snapshot = run_git(repo, ["show", f"HEAD:{roadmap_rel}"])
-            if snapshot.returncode == 0:
-                head_meta = parse_roadmap_text(repo, roadmap_path, snapshot.stdout)
-                pending = head_meta.next_stage
-                if pending.state == "pending" and is_stage_checked_done(roadmap_path, pending.stage_id):
-                    meta.next_stage = pending
-                    meta.default_verify_cmd = head_meta.default_verify_cmd
-                    return f"{pending.stage_id} 已提前勾选但尚未提交，须先修复并通过验证。", snapshot.stdout
-            elif snapshot.returncode == 124:
-                raise RuntimeError("读取 HEAD Roadmap 超时")
-        return "", ""
-
-    if args.dry_run:
-        try:
-            roadmap_text = roadmap_path.read_text(encoding="utf-8")
-            meta = parse_roadmap_text(repo, roadmap_path, roadmap_text)
-            lint_result = lint_roadmap_text(
-                repo,
-                roadmap_path,
-                roadmap_text,
-                config_verify_cmd=config_verify,
-                cli_verify_cmd=args.verify_cmd,
-            )
-            resume_reason, _ = reconcile_dirty(meta) if initial_changed else ("", "")
-        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
-            report["stopped_reason"] = str(exc)
-            return 1, report
-        report["lint"] = lint_result
-        stage = meta.next_stage
-        if stage.state == "blocked_existing":
-            report["overall_status"] = "blocked_existing"
-            report["stopped_stage_id"] = stage.stage_id
-            report["stopped_reason"] = f"Roadmap 存在未解除的阻塞阶段：{stage.line}"
-            return 2, report
-        if stage.state == "all_done":
-            report["overall_status"] = "all_done"
-            report["stopped_reason"] = "Roadmap 中所有可执行阶段均已完成。"
-            return 0, report
-
-        retry_notice = (
-            build_dirty_resume_notice(resume_reason or "工作区存在历史半成品（--resume-dirty）", initial_changed)
-            if initial_changed
-            else ""
-        )
-        prompt = render_stage_prompt(
-            prompt_template_path,
-            stage=stage,
+    if dry_run:
+        return _run_dry_run(
+            args=args,
+            repo=repo,
+            roadmap_path=roadmap_path,
             roadmap_rel=roadmap_rel,
-            architecture_rel=meta.architecture_path,
-            prev_handoff_rel=find_latest_handoff(repo),
+            prompt_template_path=prompt_template_path,
             handoff_template_path=handoff_template_path,
-            recent_commits=get_recent_commits(repo),
-            retry_notice=retry_notice,
+            branch=branch,
+            protected_branches=protected_branches,
+            allow_branches=allow_branches,
+            config_verify=config_verify,
+            initial_changed=initial_changed,
+            report=report,
+            pipeline_started=pipeline_started,
+            clock_fn=clock_fn,
         )
-        verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta, config_verify)
-        report["overall_status"] = "dry_run"
-        report["next_stage"] = dataclasses.asdict(stage)
-        report["resolved_verify_cmd"] = verify_cmd
-        report["resolved_limits"] = {
-            "max_stages": args.max_stages,
-            "max_duration": args.max_duration,
-            "max_tokens": args.max_tokens,
-        }
-        report["rendered_prompt"] = prompt
-        report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
-        return 0, report
 
     safe_repo_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo.name) or "repo"
     log_dir = Path(tempfile.gettempdir()) / "roadmap-runner-logs" / safe_repo_name
     jitter = jitter_fn or (lambda: random.uniform(0, TRANSIENT_JITTER_MAX_SECONDS))
+    report_writer = _IncrementalReportWriter(
+        getattr(args, "report_json", None), repo, git_dir, sleep_fn=sleep_fn
+    )
 
     try:
         lock = RepoLock(git_dir)
@@ -1734,7 +2542,12 @@ def run_roadmap_pipeline(
 
     current_stage_id = ""
     try:
-        first_stage_dirty_resume = bool(initial_changed and args.resume_dirty)
+        print(
+            f"[START-RUN] branch={branch} | mode={args.mode} | "
+            f"skip_permissions={args.dangerously_skip_permissions} | perm_source={perm_source}",
+            flush=True,
+        )
+        first_stage_dirty_resume = bool(initial_changed and resume_dirty)
 
         initial_text = roadmap_path.read_text(encoding="utf-8")
         if first_stage_dirty_resume:
@@ -1744,18 +2557,28 @@ def run_roadmap_pipeline(
             elif head_snapshot.returncode == 124:
                 raise RuntimeError("读取 HEAD Roadmap 超时")
         initial_visible_text = strip_fenced_code_blocks(initial_text)
-        initial_default_verify_cmd = parse_roadmap_text(repo, roadmap_path, initial_visible_text).default_verify_cmd
-        initial_commands = {}
+        initial_default_verify_cmd = parse_roadmap_text(
+            repo, roadmap_path, initial_visible_text
+        ).default_verify_cmd
+        initial_commands: dict[str, str] = {}
+        initial_plan_flags: dict[str, bool] = {}
         for match in STAGE_PENDING_RE.finditer(initial_visible_text):
-            inline = STAGE_VERIFY_RE.search(match.group(0))
+            line_text = match.group(0).strip()
+            inline = STAGE_VERIFY_RE.search(line_text)
             initial_commands[match["id"]] = inline.group(1).strip() if inline else ""
+            initial_plan_flags[match["id"]] = has_stage_flag(line_text, "PLAN")
+
         last_committed_handoff = ""
         for stage_index in range(args.max_stages):
             current_stage_id = ""
             stage_start_head = get_head_commit(repo)
             roadmap_before_text = roadmap_path.read_text(encoding="utf-8")
             meta = parse_roadmap_text(repo, roadmap_path, roadmap_before_text)
-            resume_reason, head_roadmap_text = reconcile_dirty(meta) if first_stage_dirty_resume else ("", "")
+            resume_reason, head_roadmap_text = (
+                _reconcile_dirty_roadmap(repo, roadmap_path, roadmap_rel, meta)
+                if first_stage_dirty_resume
+                else ("", "")
+            )
             stage = meta.next_stage
             current_stage_id = stage.stage_id
 
@@ -1769,7 +2592,6 @@ def run_roadmap_pipeline(
                 report["overall_status"] = "all_done"
                 return 0, report
 
-            # 若非首个允许脏续跑的阶段，开始新阶段前工作区必须干净
             if stage_index > 0:
                 pre_changed = get_changed_files(repo)
                 if pre_changed:
@@ -1786,12 +2608,26 @@ def run_roadmap_pipeline(
             ) - {stage.stage_id}
             if not resume_reason:
                 stage.verify_cmd = initial_commands.get(stage.stage_id, stage.verify_cmd)
+                stage.is_plan = initial_plan_flags.get(stage.stage_id, stage.is_plan)
                 meta.default_verify_cmd = initial_default_verify_cmd
-            verify_cmd = resolve_verify_cmd(args.verify_cmd, stage, meta, config_verify)
+            verify_cmd, verify_skip_reason = resolve_verify_spec(
+                getattr(args, "verify_cmd", None), stage, meta, config_verify
+            )
             repair_notice = ""
             if first_stage_dirty_resume:
-                repair_notice = build_dirty_resume_notice(resume_reason or "上次中断残留半成品（--resume-dirty）", initial_changed)
+                repair_notice = build_dirty_resume_notice(
+                    resume_reason or "上次中断残留半成品（--resume-dirty）", initial_changed
+                )
                 first_stage_dirty_resume = False
+
+            report["overall_status"] = "running"
+            report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
+            report_writer.flush(report)
+            verify_label = verify_cmd or f"skipped({verify_skip_reason})"
+            print(
+                f"[START] {stage.stage_id} ({stage_index + 1}/{args.max_stages}) | verify={verify_label}",
+                flush=True,
+            )
 
             transient_retries_used = 0
             verify_repair_used = False
@@ -1804,284 +2640,74 @@ def run_roadmap_pipeline(
                     else find_latest_handoff(repo)
                 )
                 recent_commits = get_recent_commits(repo)
-                prompt = render_stage_prompt(
-                    prompt_template_path,
+                (
+                    payload,
+                    cli_meta,
+                    transient_retries_used,
+                    verify_repair_used,
+                    repair_notice,
+                    worker_halt_code,
+                ) = _invoke_stage_worker(
+                    args=args,
+                    repo=repo,
                     stage=stage,
+                    meta=meta,
                     roadmap_rel=roadmap_rel,
-                    architecture_rel=meta.architecture_path,
-                    prev_handoff_rel=prev_handoff,
-                    handoff_template_path=handoff_template_path,
+                    prev_handoff=prev_handoff,
                     recent_commits=recent_commits,
-                    retry_notice=repair_notice,
-                )
-
-                cmd = build_agy_command(
-                    agy_bin=args.agy_bin,
+                    prompt_template_path=prompt_template_path,
+                    handoff_template_path=handoff_template_path,
                     schema_path=schema_path,
-                    timeout_sec=args.timeout,
-                    mode=args.mode,
-                    model=args.model,
-                    effort=args.effort,
-                    dangerously_skip_permissions=args.dangerously_skip_permissions,
+                    log_dir=log_dir,
+                    repair_notice=repair_notice,
+                    verify_repair_used=verify_repair_used,
+                    transient_retries_used=transient_retries_used,
+                    report=report,
+                    agy_executor=agy_executor,
+                    sleep_fn=sleep_fn,
+                    jitter=jitter,
                 )
-                env = os.environ.copy()
-                env["ROADMAP_RUNNER_ACTIVE"] = "1"
-                env["PYTHONIOENCODING"] = "utf-8"
-
-                payload: dict[str, Any] | None = None
-                cli_meta: dict[str, Any] = {}
-                last_error = ""
-
-                # 瞬态网络/429 重试循环（最多 1 次首跑 + 3 次重试）
-                for transient_try in range(len(TRANSIENT_BACKOFF_SECONDS) + 1):
-                    if transient_try > 0:
-                        dirty_now = get_changed_files(repo)
-                        retry_notice = (
-                            build_dirty_resume_notice(last_error, dirty_now)
-                            if dirty_now
-                            else f"> 【瞬态重试提醒】上一轮因「{last_error}」中断，请重新完成本阶段任务。"
-                        )
-                        prompt = render_stage_prompt(
-                            prompt_template_path,
-                            stage=stage,
-                            roadmap_rel=roadmap_rel,
-                            architecture_rel=meta.architecture_path,
-                            prev_handoff_rel=prev_handoff,
-                            handoff_template_path=handoff_template_path,
-                            recent_commits=recent_commits,
-                            retry_notice="\n".join(filter(None, (repair_notice, retry_notice))),
-                        )
-
-                    attempt_tag = (
-                        f"repair-try{transient_try + 1}"
-                        if verify_repair_used
-                        else f"try{transient_try + 1}"
-                    )
-                    proc = agy_executor(repo, cmd, prompt, args.timeout, env)
-                    log_path = write_attempt_log(log_dir, stage.stage_id, attempt_tag, cmd, proc)
-                    report["log_files"].append(str(log_path))
-
-                    parsed_payload, parsed_meta, parse_err = extract_stage_result(proc.stdout)
-                    cli_meta = parsed_meta
-                    usage = cli_meta.get("usage", {})
-                    if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
-                        report["total_tokens"] += usage["total_tokens"]
-
-                    if proc.returncode == 0 and parsed_payload is not None and not proc.timed_out:
-                        payload = parsed_payload
-                        break
-
-                    stderr_tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else ""
-                    cli_error = str(cli_meta.get("cli_error", "")).strip()
-                    if proc.returncode != 0:
-                        err_summary = cli_error or stderr_tail or parse_err or f"退出码 {proc.returncode}"
-                    else:
-                        err_summary = parse_err or cli_error or stderr_tail or f"退出码 {proc.returncode}"
-                    last_error = err_summary
-                    failure_kind = classify_failure(proc, cli_error, args.timeout)
-
-                    if failure_kind == "transient" and transient_retries_used < len(TRANSIENT_BACKOFF_SECONDS):
-                        wait_seconds = TRANSIENT_BACKOFF_SECONDS[transient_retries_used] + jitter()
-                        transient_retries_used += 1
-                        print(
-                            f"[{stage.stage_id}] 命中瞬态网络/限流故障（{err_summary}），"
-                            f"{wait_seconds:.1f}s 后进行第 {transient_retries_used}/{len(TRANSIENT_BACKOFF_SECONDS)} 次重试...",
-                            file=sys.stderr,
-                        )
-                        sleep_fn(wait_seconds)
-                        continue
-
-                    if failure_kind == "timeout":
-                        report["overall_status"] = "failed"
-                        report["stopped_stage_id"] = stage.stage_id
-                        report["stopped_reason"] = (
-                            f"阶段 {stage.stage_id} 超时（>{args.timeout}s），已终止且不自动重试。"
-                            f"请评估阶段粒度是否过大。日志：{log_path}"
-                        )
-                        return 1, report
-
-                    if failure_kind == "fatal_auth":
-                        report["overall_status"] = "failed"
-                        report["stopped_stage_id"] = stage.stage_id
-                        report["stopped_reason"] = (
-                            f"阶段 {stage.stage_id} 命中认证/配额/权限拒绝错误（0 重试硬停机）：{err_summary}。日志：{log_path}"
-                        )
-                        return 1, report
-
-                    # JSON 解析或普通执行失败：若尚未使用定点修复重试机会，给予 1 次修复机会
-                    cli_is_error = str(cli_meta.get("cli_status", "")).upper() == "ERROR"
-                    if not verify_repair_used and proc.returncode == 0 and parsed_payload is None and not cli_is_error:
-                        verify_repair_used = True
-                        repair_notice = build_verify_retry_notice(
-                            "JSON Schema 结构校验",
-                            1,
-                            f"{parse_err}\n请严格按 stage_result.schema.json 返回有效 JSON。",
-                        )
-                        break
-
-                    report["overall_status"] = "failed"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = (
-                        f"阶段 {stage.stage_id} 执行失败（{failure_kind}）：{err_summary}。日志：{log_path}"
-                    )
-                    return 1, report
-
+                if worker_halt_code is not None:
+                    return worker_halt_code, report
                 if payload is None:
-                    # 触发了 JSON 校验定点修复循环，继续下一轮 while
                     continue
 
-                # ===== 提交前门禁 1：状态与阶段一致性门禁 =====
-                if get_head_commit(repo) != stage_start_head:
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = "Worker 移动了阶段起始 HEAD，禁止提交。"
-                    return 1, report
-                if payload["status"] == "all_done":
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = f"外层已分配待办阶段 {stage.stage_id}，Worker 不得越权宣告 all_done。"
-                    return 1, report
-
-                if payload["status"] == "blocked":
-                    report["overall_status"] = "blocked"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = (
-                        payload["blocker_reason"].strip()
-                        or payload["summary"].strip()
-                        or "Worker 上报 blocked 但未填写 blocker_reason"
-                    )
-                    return 2, report
-
-                if payload["blocker_reason"].strip():
-                    report["overall_status"] = "blocked"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = (
-                        f"Worker 返回 status=done 但 blocker_reason 非空：{payload['blocker_reason']}"
-                    )
-                    return 2, report
-
-                if payload["stage_id"].strip() != stage.stage_id:
-                    report["overall_status"] = "failed"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = (
-                        f"阶段编号不匹配：期望 {stage.stage_id}，Worker 返回 {payload['stage_id']!r}"
-                    )
-                    return 1, report
-
-                # ===== 提交前门禁 2：变更非空与安全红线门禁 =====
-                changed_files = get_changed_files(repo)
-                policy_error = changed_files_error(changed_files, args.forbid_path or [])
-                if policy_error:
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = policy_error
-                    return 1, report
-
-                # 门禁 3：产物必须属于本阶段，不得代勾后续阶段。
-                def check_artifacts(changed: list[str]) -> tuple[str, str]:
-                    ok, handoff = validate_handoff_file(repo, payload["handoff_doc"])
-                    if not ok:
-                        return "", handoff
-                    if handoff not in changed:
-                        return "", f"交接文档不属于本阶段变更：{handoff}"
-                    if not roadmap_path.is_file():
-                        return "", f"{roadmap_rel} 中 {stage.stage_id} 尚未勾选为 - [x]"
-                    try:
-                        if not is_stage_checked_done(roadmap_path, stage.stage_id):
-                            return "", f"{roadmap_rel} 中 {stage.stage_id} 尚未勾选为 - [x]"
-                        for other_id in sorted(other_pending_before):
-                            if is_stage_checked_done(roadmap_path, other_id):
-                                return "", f"越界勾选阶段：{other_id}"
-                    except (OSError, UnicodeDecodeError) as exc:
-                        return "", f"无法读取 {roadmap_rel}：{exc}"
-                    return handoff, ""
-
-                handoff_info, gate_msg = check_artifacts(changed_files)
-                if gate_msg:
-                    if not verify_repair_used:
-                        verify_repair_used = True
-                        repair_notice = build_verify_retry_notice("产物完整性门禁", 1, gate_msg)
-                        continue
-                    report["overall_status"] = "failed"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = f"产物完整性门禁连续失败：{gate_msg}"
-                    return 1, report
-
-                # ===== 提交前门禁 4：独立验证命令门禁 =====
-                verify_passed = True if verify_cmd else None
-                if verify_cmd:
-                    verify_proc = verify_executor(repo, verify_cmd, min(args.timeout, 600))
-                    verify_log = write_attempt_log(
-                        log_dir,
-                        stage.stage_id,
-                        "verify-repair" if verify_repair_used else "verify",
-                        [verify_cmd],
-                        verify_proc,
-                    )
-                    report["log_files"].append(str(verify_log))
-                    if verify_proc.returncode != 0 or verify_proc.timed_out:
-                        verify_passed = False
-                        combined_out = f"{verify_proc.stdout}\n{verify_proc.stderr}".strip()
-                        if not verify_repair_used:
-                            verify_repair_used = True
-                            repair_notice = build_verify_retry_notice(
-                                verify_cmd, verify_proc.returncode, combined_out
-                            )
-                            print(
-                                f"[{stage.stage_id}] 独立复验失败（退出码 {verify_proc.returncode}），"
-                                "注入错误输出进行唯一一次定点修复重试...",
-                                file=sys.stderr,
-                            )
-                            continue
-                        report["overall_status"] = "failed"
-                        report["stopped_stage_id"] = stage.stage_id
-                        report["stopped_reason"] = (
-                            f"独立验证命令 `{verify_cmd}` 连续 2 轮失败（退出码 {verify_proc.returncode}），"
-                            f"触发两轮止损停机且不提交。日志：{verify_log}"
-                        )
-                        return 1, report
-
-                # ===== 提交前门禁 5：分支保护与本地提交 =====
-                cur_branch = get_current_branch(repo)
-                reason = check_branch_policy(
-                    cur_branch, protected_branches, allow_branches, args.allow_main
-                )
-                if not reason and cur_branch != initial_branch:
-                    reason = f"分支已从启动分支 '{initial_branch}' 切换为 '{cur_branch}'，禁止提交。"
-                if not reason and get_head_commit(repo) != stage_start_head:
-                    reason = "阶段起始 HEAD 已改变，禁止提交。"
-                if not reason:
-                    final_changed = get_changed_files(repo)
-                    reason = changed_files_error(final_changed, args.forbid_path or [])
-                    if not reason:
-                        handoff_info, reason = check_artifacts(final_changed)
-                if reason:
-                    report["overall_status"] = "failed"
-                    report["stopped_stage_id"] = stage.stage_id
-                    report["stopped_reason"] = f"提交前门禁：{reason}"
-                    return 1, report
-
-                short_hash, final_title = commit_stage_changes(
-                    repo,
-                    payload["commit_message"],
-                    stage.stage_id,
+                (
+                    outcome,
                     handoff_info,
+                    verify_repair_used,
+                    gate_repair_notice,
+                    gate_halt_code,
+                ) = _run_commit_gates_and_commit(
+                    args=args,
+                    repo=repo,
+                    roadmap_path=roadmap_path,
+                    roadmap_rel=roadmap_rel,
+                    stage=stage,
+                    stage_start_head=stage_start_head,
+                    initial_branch=initial_branch,
+                    protected_branches=protected_branches,
+                    allow_branches=allow_branches,
+                    other_pending_before=other_pending_before,
+                    verify_cmd=verify_cmd,
+                    verify_skip_reason=verify_skip_reason,
+                    payload=payload,
+                    cli_meta=cli_meta,
+                    log_dir=log_dir,
+                    verify_repair_used=verify_repair_used,
+                    report=report,
+                    verify_executor=verify_executor,
                 )
-                stage_record = {
-                    "stage_id": stage.stage_id,
-                    "commit_hash": short_hash,
-                    "commit_message": final_title,
-                    "handoff_doc": handoff_info,
-                    "summary": payload["summary"],
-                    "verify_cmd": verify_cmd,
-                    "verify_passed": verify_passed,
-                    "verify_status": "passed" if verify_passed else "skipped",
-                    "changed_count": len(final_changed),
-                    "conversation_id": cli_meta.get("conversation_id", ""),
-                }
-                report["stages_committed"].append(stage_record)
-                print(
-                    f"[DONE] {stage.stage_id} -> {short_hash} | {final_title} | handoff: {handoff_info}"
-                )
+                if outcome == "retry":
+                    repair_notice = gate_repair_notice
+                    continue
+                if outcome == "halt":
+                    return gate_halt_code if gate_halt_code is not None else 1, report
+
                 last_committed_handoff = handoff_info
                 stage_committed = True
+                report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
+                report_writer.flush(report)
 
             if stage.is_checkpoint:
                 report["overall_status"] = "checkpoint_paused"
@@ -2091,7 +2717,6 @@ def run_roadmap_pipeline(
                 )
                 return 0, report
 
-            # 阶段提交完成后检查总时长与总 Token 预算熔断（避免中途中断留脏工作区）
             elapsed_now = max(0.0, clock_fn() - pipeline_started)
             report["elapsed_seconds"] = round(elapsed_now, 3)
             duration_hit = args.max_duration is not None and elapsed_now >= args.max_duration
@@ -2121,7 +2746,6 @@ def run_roadmap_pipeline(
                     )
                 return 0, report
 
-        # 跑满 max_stages 后检查是否恰好全部完成
         current_stage_id = ""
         final_meta = parse_roadmap(repo, roadmap_path)
         if final_meta.next_stage.state == "blocked_existing":
@@ -2146,6 +2770,9 @@ def run_roadmap_pipeline(
         return 1, report
     finally:
         report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
+        if report.get("overall_status") == "running":
+            report["overall_status"] = "failed"
+        report_writer.flush(report)
         lock.release()
 
 
@@ -2213,6 +2840,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="透传给 agy（仅在受控沙箱或测试仓库谨慎启用）",
     )
+    parser.add_argument(
+        "--inherit-host-permissions",
+        action="store_true",
+        help="未显式指定 CLI 权限且项目配置未设 mode 时，从宿主持久化配置原子继承权限预设",
+    )
     parser.add_argument("--agy-bin", default="agy", help="agy 可执行文件路径（默认 agy）")
     parser.add_argument("--schema", default=str(DEFAULT_SCHEMA_PATH), help="JSON Schema 路径")
     parser.add_argument(
@@ -2274,8 +2906,35 @@ def print_summary(report: dict[str, Any]) -> None:
         if limits.get("max_tokens") is not None:
             limit_parts.append(f"max_tokens={limits['max_tokens']}")
         limit_str = f" | 预算上限: {', '.join(limit_parts)}" if limit_parts else ""
-        print(f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | Roadmap: {roadmap_rel} | "
-              f"独立复验: {report.get('resolved_verify_cmd') or '（无）'}{limit_str}")
+        branch_name = report.get("branch", "")
+        branch_warn = report.get("branch_policy_warning", "")
+        if branch_warn:
+            if branch_name in PROTECTED_BRANCHES and "--allow-main" in branch_warn:
+                branch_display = f"{branch_name} [受保护，正式运行需切分支或 --allow-main]"
+            else:
+                branch_display = f"{branch_name} [受保护/策略提示：{branch_warn}]"
+        else:
+            branch_display = branch_name
+        verify_display = report.get("resolved_verify_cmd") or (
+            f"（跳过：{report['verify_skip_reason']}）" if report.get("verify_skip_reason") else "（无）"
+        )
+        perms = report.get("resolved_permissions") or {}
+        perm_str = (
+            f" | 权限: {perms.get('mode', 'accept-edits')}"
+            f"(skip={bool(perms.get('dangerously_skip_permissions', False))}, "
+            f"source={perms.get('source', 'default')})"
+            if perms
+            else ""
+        )
+        print(
+            f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | 分支: {branch_display} | "
+            f"Roadmap: {roadmap_rel} | 独立复验: {verify_display}{perm_str}{limit_str}"
+        )
+        if perms.get("dangerously_skip_permissions"):
+            print(
+                f"[DRY-RUN] [WARN] 当前已解析为 dangerously_skip_permissions=True"
+                f"（source={perms.get('source', 'unknown')}），正式运行将跳过工具确认，请确认目标仓库可信。"
+            )
         if lint_result and (lint_result.get("error_count", 0) or lint_result.get("warning_count", 0)):
             print(
                 f"[DRY-RUN] 附带体检提示：{lint_result['error_count']} 个错误，"
@@ -2286,17 +2945,36 @@ def print_summary(report: dict[str, Any]) -> None:
         print(report.get("rendered_prompt", ""))
         return
 
+    perms = report.get("resolved_permissions") or {}
+    perm_summary = (
+        f" | mode={perms.get('mode')}(skip={bool(perms.get('dangerously_skip_permissions', False))}, "
+        f"source={perms.get('source')})"
+        if perms
+        else ""
+    )
     print(
-        f"[SUMMARY] status={status} | branch={report.get('branch')} | "
+        f"[SUMMARY] status={status} | branch={report.get('branch')}{perm_summary} | "
         f"committed={len(report.get('stages_committed', []))} | total_tokens={report.get('total_tokens', 0)}"
     )
+    if report.get("branch_policy_warning"):
+        print(f"[BRANCH] 策略提示：{report['branch_policy_warning']}")
     for item in report.get("stages_committed", []):
+        skip_note = (
+            f" [verify: skipped ({item['verify_skip_reason']})]"
+            if item.get("verify_status") == "skipped" and item.get("verify_skip_reason")
+            else ""
+        )
         print(
             f"  - {item['stage_id']}: {item['commit_hash']} {item['commit_message']} "
-            f"(handoff: {item['handoff_doc']})"
+            f"(handoff: {item['handoff_doc']}){skip_note}"
         )
     if report.get("stopped_reason"):
         print(f"[STOP] {report['stopped_reason']}")
+    if status == "blocked" and report.get("roadmap_marked_blocked") is False:
+        print(
+            f"[BLOCKED-CHECK] 人工核查提醒：{roadmap_rel} 中阶段 {report.get('stopped_stage_id')} "
+            "尚未标为 `- [!]`，请核对 Roadmap 状态后再恢复推进。"
+        )
     if lint_result and (lint_result.get("error_count", 0) or lint_result.get("warning_count", 0)):
         print(
             f"[LINT] 检测到格式体检问题：{lint_result['error_count']} 个错误，"
@@ -2310,9 +2988,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     exit_code, report = run_roadmap_pipeline(args)
     if args.report_json:
-        report_path = Path(args.report_json)
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_report_json_safe(Path(args.report_json), report)
     print_summary(report)
     return exit_code
 
